@@ -1,0 +1,770 @@
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Optional
+from google import genai
+from dotenv import load_dotenv
+load_dotenv()
+import hashlib, os, secrets, uuid
+
+import httpx
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from jose import jwt, JWTError
+from passlib.context import CryptContext
+from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import create_engine, Column, Integer, String, Text, Float, DateTime, ForeignKey, Boolean
+from sqlalchemy.orm import declarative_base, sessionmaker, Session
+from sqlalchemy import UniqueConstraint, Index, func
+from sqlalchemy.exc import IntegrityError
+from fastapi.staticfiles import StaticFiles
+
+APP_ENV = os.getenv("APP_ENV", "development")
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./janseva.db")
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
+elif DATABASE_URL.startswith("postgresql://") and "+psycopg" not in DATABASE_URL:
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
+connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+Base = declarative_base()
+pwd = CryptContext(schemes=["bcrypt_sha256", "bcrypt"], deprecated="auto")
+JWT_SECRET = os.getenv("JWT_SECRET", "dev-only-change-me")
+if APP_ENV == "production" and (JWT_SECRET == "dev-only-change-me" or len(JWT_SECRET) < 32):
+    raise RuntimeError("Set a unique JWT_SECRET of at least 32 characters in production.")
+JWT_ALG = "HS256"
+OTP_STORE = {}
+UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", "uploads")); UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True)
+    name = Column(String(120), nullable=False)
+    phone = Column(String(20), unique=True, index=True, nullable=False)
+    email = Column(String(255), nullable=True)
+    gender = Column(String(30), nullable=True)
+    pin_hash = Column(String(255), nullable=True)
+    password_hash = Column(String(255), nullable=False)
+    preferred_language = Column(String(8), default="en")
+    phone_verified = Column(Boolean, default=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+class Complaint(Base):
+    __tablename__ = "complaints"
+    id = Column(Integer, primary_key=True)
+    reference = Column(String(24), unique=True, index=True, nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    title = Column(String(180), nullable=False)
+    description = Column(Text, nullable=False)
+    department = Column(String(100), nullable=False)
+    category = Column(String(100), default="General")
+    status = Column(String(40), default="Submitted")
+    latitude = Column(Float, nullable=True)
+    longitude = Column(Float, nullable=True)
+    address = Column(String(500), nullable=True)
+    media_path = Column(String(500), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+class ComplaintSupport(Base):
+    __tablename__ = "complaint_supports"
+    id = Column(Integer, primary_key=True)
+    complaint_id = Column(Integer, ForeignKey("complaints.id"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    __table_args__ = (UniqueConstraint("complaint_id", "user_id", name="uq_complaint_support_user"),)
+
+class ComplaintEvent(Base):
+    __tablename__ = "complaint_events"
+    id = Column(Integer, primary_key=True)
+    complaint_id = Column(Integer, ForeignKey("complaints.id"), nullable=False, index=True)
+    event = Column(String(100), nullable=False)
+    status = Column(String(40), nullable=True)
+    remarks = Column(Text, nullable=True)
+    actor_role = Column(String(40), default="system")
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+class CitizenNotification(Base):
+    __tablename__ = "citizen_notifications"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    complaint_id = Column(Integer, ForeignKey("complaints.id"), nullable=True, index=True)
+    title = Column(String(160), nullable=False)
+    message = Column(Text, nullable=False)
+    kind = Column(String(40), default="info")
+    is_read = Column(Boolean, default=False)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+class OTPChallenge(Base):
+    __tablename__ = "otp_challenges"
+    phone = Column(String(20), primary_key=True)
+    code_hash = Column(String(64), nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    verified = Column(Boolean, default=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+class ComplaintFeedback(Base):
+    __tablename__ = "complaint_feedback"
+    id = Column(Integer, primary_key=True)
+    complaint_id = Column(Integer, ForeignKey("complaints.id"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    rating = Column(Integer, nullable=False)
+    feedback = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    __table_args__ = (UniqueConstraint("complaint_id", "user_id", name="uq_complaint_feedback_user"),)
+
+Base.metadata.create_all(bind=engine)
+# Add a database-level duplicate-support guard without deleting or rewriting any existing rows.
+from sqlalchemy import text
+with engine.begin() as conn:
+    duplicate_groups = conn.execute(text("SELECT COUNT(*) FROM (SELECT complaint_id, user_id FROM complaint_supports GROUP BY complaint_id, user_id HAVING COUNT(*) > 1) AS duplicates")).scalar() or 0
+    if duplicate_groups == 0:
+        conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_complaint_support_user_idx ON complaint_supports (complaint_id, user_id)"))
+    else:
+        print("[JANSEVA MIGRATION WARNING] Existing duplicate support rows detected; unique index skipped to preserve data. Review duplicates before enabling the database constraint.")
+# Safe additive SQLite migration for existing citizen databases.
+if DATABASE_URL.startswith("sqlite"):
+    from sqlalchemy import inspect, text
+    existing_columns = {c["name"] for c in inspect(engine).get_columns("users")}
+    with engine.begin() as conn:
+        if "gender" not in existing_columns:
+            conn.execute(text("ALTER TABLE users ADD COLUMN gender VARCHAR(30)"))
+        if "pin_hash" not in existing_columns:
+            conn.execute(text("ALTER TABLE users ADD COLUMN pin_hash VARCHAR(255)"))
+
+app = FastAPI(title="JanSeva AI Citizen API", version="2.0.0")
+
+
+cors_origins = [
+    x.strip()
+    for x in os.getenv(
+        "CORS_ORIGINS",
+        "https://main.d1k6s7nu6au0lt.amplifyapp.com,https://localhost:5173",
+    ).split(",")
+    if x.strip()
+]
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+bearer = HTTPBearer(auto_error=False)
+app.mount("/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
+
+class RegisterIn(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    phone: str = Field(min_length=10, max_length=20)
+    password: str = Field(min_length=8, max_length=128)
+    email: Optional[EmailStr] = None
+    language: str = "en"
+    captcha_token: Optional[str] = None
+
+class OTPIn(BaseModel):
+    phone: str
+    otp: str
+
+class LoginIn(BaseModel):
+    phone: str
+    password: str
+    captcha_token: Optional[str] = None
+
+class ComplaintIn(BaseModel):
+    title: str = Field(min_length=4, max_length=180)
+    description: str = Field(min_length=10, max_length=5000)
+    department: str
+    category: str = "General"
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    address: Optional[str] = None
+
+class AIIn(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+    language: str = "en"
+
+class LanguageIn(BaseModel):
+    language: str
+
+
+class ProfileUpdateIn(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    email: Optional[EmailStr] = None
+    gender: Optional[str] = Field(default=None, max_length=30)
+    phone: Optional[str] = Field(default=None, min_length=8, max_length=20)
+
+class PasswordChangeIn(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+class ForgotPasswordIn(BaseModel):
+    phone: str = Field(min_length=10, max_length=20)
+
+class ResetPasswordIn(BaseModel):
+    phone: str = Field(min_length=10, max_length=20)
+    otp: str = Field(min_length=6, max_length=6)
+    new_password: str = Field(min_length=8, max_length=128)
+
+class PINSetIn(BaseModel):
+    pin: str = Field(min_length=4, max_length=8, pattern=r"^[0-9]+$")
+
+class PINVerifyIn(BaseModel):
+    pin: str = Field(min_length=4, max_length=8, pattern=r"^[0-9]+$")
+
+
+def db_dep():
+    db = SessionLocal()
+    try: yield db
+    finally: db.close()
+
+def verify_captcha(token: Optional[str]):
+    secret = os.getenv("RECAPTCHA_SECRET_KEY", "")
+    if not secret: return  # local development only; configure secret in production
+    if not token: raise HTTPException(400, "Please complete the CAPTCHA")
+    try:
+        response = httpx.post("https://www.google.com/recaptcha/api/siteverify", data={"secret": secret, "response": token}, timeout=8)
+        if not response.json().get("success"): raise HTTPException(400, "CAPTCHA verification failed")
+    except httpx.HTTPError:
+        raise HTTPException(503, "CAPTCHA verification service unavailable")
+
+def create_token(user: User):
+    exp = datetime.now(timezone.utc) + timedelta(minutes=int(os.getenv("ACCESS_TOKEN_MINUTES", "720")))
+    return jwt.encode({"sub": str(user.id), "exp": exp}, JWT_SECRET, algorithm=JWT_ALG)
+
+def current_user(creds: HTTPAuthorizationCredentials = Depends(bearer), db: Session = Depends(db_dep)):
+    if not creds: raise HTTPException(401, "Sign in required")
+    try: uid = int(jwt.decode(creds.credentials, JWT_SECRET, algorithms=[JWT_ALG])["sub"])
+    except (JWTError, ValueError, KeyError): raise HTTPException(401, "Invalid or expired session")
+    user = db.get(User, uid)
+    if not user: raise HTTPException(401, "Account not found")
+    return user
+
+def user_json(u): return {"id":u.id,"name":u.name,"phone":u.phone,"email":u.email,"gender":u.gender,"language":u.preferred_language,"pin_enabled":bool(u.pin_hash),"phone_verified":bool(u.phone_verified)}
+def complaint_json(c): return {"id":c.id,"reference":c.reference,"title":c.title,"description":c.description,"department":c.department,"category":c.category,"status":c.status,"latitude":c.latitude,"longitude":c.longitude,"address":c.address,"media_url":("/uploads/"+Path(c.media_path).name) if c.media_path else None,"created_at":c.created_at.isoformat() if c.created_at else None}
+def haversine_m(lat1, lon1, lat2, lon2):
+    from math import radians, sin, cos, asin, sqrt
+    r=6371000
+    dlat=radians(lat2-lat1); dlon=radians(lon2-lon1)
+    a=sin(dlat/2)**2+cos(radians(lat1))*cos(radians(lat2))*sin(dlon/2)**2
+    return 2*r*asin(sqrt(a))
+def support_count(db, complaint_id):
+    return db.query(ComplaintSupport).filter(ComplaintSupport.complaint_id==complaint_id).count()
+
+@app.get("/")
+def root(): return {"app":"Jan Seva Citizen API","status":"running","docs":"/docs"}
+
+@app.get("/api/location/reverse-geocode")
+async def reverse_geocode(latitude: float, longitude: float):
+    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+        raise HTTPException(status_code=400, detail="Invalid coordinates")
+
+    url = "https://nominatim.openstreetmap.org/reverse"
+
+    params = {
+        "format": "jsonv2",
+        "lat": latitude,
+        "lon": longitude,
+        "zoom": 18,
+        "addressdetails": 1
+    }
+
+    headers = {
+        "User-Agent": "JanSevaCitizenPortal/1.0"
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=12) as client:
+            response = await client.get(
+                url,
+                params=params,
+                headers=headers
+            )
+            response.raise_for_status()
+            data = response.json()
+
+        address = data.get("address", {})
+
+        parts = [
+            address.get("house_number"),
+            address.get("road"),
+            address.get("neighbourhood"),
+            address.get("suburb"),
+            address.get("village") or address.get("town"),
+            address.get("city") or address.get("county"),
+            address.get("state")
+        ]
+
+        readable_address = ", ".join(
+            str(part) for part in parts if part
+        )
+
+        return {
+            "address": readable_address or data.get("display_name", ""),
+            "display_name": data.get("display_name", ""),
+            "latitude": latitude,
+            "longitude": longitude
+        }
+
+    except httpx.HTTPError:
+        raise HTTPException(
+            status_code=502,
+            detail="Address lookup service unavailable"
+        )
+
+
+@app.post("/api/auth/register")
+def register(data: RegisterIn, db: Session = Depends(db_dep)):
+    verify_captcha(data.captcha_token)
+    if APP_ENV == "production" and os.getenv("AWS_SNS_ENABLED", "false").lower() != "true":
+        raise HTTPException(503, "Production OTP delivery is not configured. Contact the portal operator.")
+    if db.query(User).filter(User.phone == data.phone).first(): raise HTTPException(409, "Mobile number already registered")
+    user = User(name=data.name.strip(), phone=data.phone.strip(), email=str(data.email) if data.email else None, password_hash=pwd.hash(data.password), preferred_language=data.language)
+    db.add(user); db.commit(); db.refresh(user)
+    code = f"{secrets.randbelow(1000000):06d}"
+    challenge = db.query(OTPChallenge).filter(OTPChallenge.phone == data.phone).first()
+    if challenge:
+        challenge.code_hash = hashlib.sha256(code.encode()).hexdigest(); challenge.expires_at = datetime.utcnow()+timedelta(minutes=int(os.getenv("OTP_EXPIRY_MINUTES","5"))); challenge.verified = False; challenge.created_at = datetime.utcnow()
+    else:
+        db.add(OTPChallenge(phone=data.phone, code_hash=hashlib.sha256(code.encode()).hexdigest(), expires_at=datetime.utcnow()+timedelta(minutes=int(os.getenv("OTP_EXPIRY_MINUTES","5"))), verified=False))
+    db.commit()
+    # Production SMS delivery through AWS SNS (credentials should come from an IAM role, not source code).
+    if os.getenv("AWS_SNS_ENABLED", "false").lower() == "true":
+        try:
+            import boto3
+            boto3.client("sns", region_name=os.getenv("AWS_REGION", "ap-south-1")).publish(
+                PhoneNumber=data.phone, Message=f"Your Jan Seva verification code is {code}. It expires in 5 minutes."
+            )
+        except Exception as exc:
+            raise HTTPException(502, "Could not send verification SMS. Check AWS SNS configuration.") from exc
+    else:
+        print(f"[JAN SEVA DEV OTP] {data.phone}: {code}")
+    result = {"message":"Registration created. Verify the OTP sent to your mobile.","phone":data.phone}
+    if APP_ENV == "development" and os.getenv("DEV_RETURN_OTP", "true").lower() == "true": result["dev_otp"] = code
+    return result
+
+@app.post("/api/auth/verify-otp")
+def verify_otp(data: OTPIn, db: Session = Depends(db_dep)):
+    item = db.query(OTPChallenge).filter(OTPChallenge.phone == data.phone).first()
+    if not item or datetime.utcnow() > item.expires_at or not secrets.compare_digest(item.code_hash, hashlib.sha256(data.otp.encode()).hexdigest()): raise HTTPException(400, "Invalid or expired OTP")
+    item.verified = True
+    user = db.query(User).filter(User.phone == data.phone).first()
+    if not user: raise HTTPException(404, "Account not found")
+    user.phone_verified = True; db.commit()
+    return {"message":"Mobile verified","access_token":create_token(user),"token_type":"bearer","user":user_json(user)}
+
+@app.post("/api/auth/login")
+def login(data: LoginIn, db: Session = Depends(db_dep)):
+    verify_captcha(data.captcha_token)
+    user = db.query(User).filter(User.phone == data.phone).first()
+    if not user or not pwd.verify(data.password, user.password_hash): raise HTTPException(401, "Invalid mobile number or password")
+    if not user.phone_verified: raise HTTPException(403, "Verify your mobile number using OTP before signing in")
+    return {"access_token":create_token(user),"token_type":"bearer","user":user_json(user)}
+
+@app.post("/api/auth/forgot-password")
+def forgot_password(data: ForgotPasswordIn, db: Session = Depends(db_dep)):
+    # Use a generic response so callers cannot discover whether a mobile number is registered.
+    user = db.query(User).filter(User.phone == data.phone.strip()).first()
+    generic = {"message":"If this mobile number is registered, a recovery OTP has been sent."}
+    if not user or not user.phone_verified:
+        return generic
+    if APP_ENV == "production" and os.getenv("AWS_SNS_ENABLED", "false").lower() != "true":
+        raise HTTPException(503, "Password recovery SMS is not configured. Contact the portal operator.")
+    code = f"{secrets.randbelow(1000000):06d}"
+    challenge = db.query(OTPChallenge).filter(OTPChallenge.phone == user.phone).first()
+    expiry = datetime.utcnow() + timedelta(minutes=int(os.getenv("OTP_EXPIRY_MINUTES", "5")))
+    if challenge:
+        challenge.code_hash = hashlib.sha256(code.encode()).hexdigest()
+        challenge.expires_at = expiry
+        challenge.verified = False
+        challenge.created_at = datetime.utcnow()
+    else:
+        db.add(OTPChallenge(phone=user.phone, code_hash=hashlib.sha256(code.encode()).hexdigest(), expires_at=expiry, verified=False))
+    db.commit()
+    if os.getenv("AWS_SNS_ENABLED", "false").lower() == "true":
+        try:
+            import boto3
+            boto3.client("sns", region_name=os.getenv("AWS_REGION", "ap-south-1")).publish(PhoneNumber=user.phone, Message=f"Your JanSeva password reset code is {code}. It expires in 5 minutes.")
+        except Exception as exc:
+            raise HTTPException(502, "Could not send recovery SMS. Check SMS provider configuration.") from exc
+    else:
+        print(f"[JAN SEVA DEV PASSWORD RESET OTP] {user.phone}: {code}")
+        if APP_ENV == "development" and os.getenv("DEV_RETURN_OTP", "true").lower() == "true":
+            generic["dev_otp"] = code
+    return generic
+
+@app.post("/api/auth/reset-password")
+def reset_password(data: ResetPasswordIn, db: Session = Depends(db_dep)):
+    user = db.query(User).filter(User.phone == data.phone.strip()).first()
+    challenge = db.query(OTPChallenge).filter(OTPChallenge.phone == data.phone.strip()).first()
+    submitted_hash = hashlib.sha256(data.otp.encode()).hexdigest()
+    if not user or not user.phone_verified or not challenge or datetime.utcnow() > challenge.expires_at or not secrets.compare_digest(challenge.code_hash, submitted_hash):
+        raise HTTPException(400, "Invalid or expired recovery code. Request a new OTP and try again.")
+    if pwd.verify(data.new_password, user.password_hash):
+        raise HTTPException(400, "Choose a password different from your current password.")
+    user.password_hash = pwd.hash(data.new_password)
+    db.delete(challenge)
+    db.commit()
+    return {"message":"Password reset successfully. Please sign in with your new password."}
+
+@app.get("/api/auth/me")
+def me(user: User = Depends(current_user)): return user_json(user)
+
+@app.patch("/api/profile/language")
+def update_language(data: LanguageIn, user: User = Depends(current_user), db: Session = Depends(db_dep)):
+    if data.language not in ["en","kn","hi"]: raise HTTPException(400,"Unsupported language")
+    user.preferred_language=data.language; db.commit(); return {"language":user.preferred_language}
+
+@app.get("/api/profile")
+def get_profile(user: User = Depends(current_user)):
+    return user_json(user)
+
+
+@app.put("/api/profile")
+def update_profile(
+    data: ProfileUpdateIn,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_dep)
+):
+    user.name = data.name.strip()
+    user.email = str(data.email) if data.email else None
+    user.gender = data.gender.strip() if data.gender else None
+
+    if data.phone and data.phone.strip():
+        new_phone = data.phone.strip()
+
+        existing_user = db.query(User).filter(
+            User.phone == new_phone,
+            User.id != user.id
+        ).first()
+
+        if existing_user:
+            raise HTTPException(
+                status_code=409,
+                detail="This mobile number is already registered."
+            )
+
+        if user.phone != new_phone:
+            user.phone = new_phone
+            user.phone_verified = False
+
+    db.commit()
+    db.refresh(user)
+
+    return {
+        "message": "Profile updated successfully",
+        "user": user_json(user)
+    }
+
+
+@app.post("/api/profile/change-password")
+def change_password(data: PasswordChangeIn, user: User = Depends(current_user), db: Session = Depends(db_dep)):
+    if not pwd.verify(data.current_password, user.password_hash):
+        raise HTTPException(400,"Current password is incorrect")
+    if data.current_password == data.new_password:
+        raise HTTPException(400,"Choose a different new password")
+    user.password_hash = pwd.hash(data.new_password)
+    db.commit()
+    return {"message":"Password changed successfully. Please sign in again if you are using another device."}
+
+@app.post("/api/profile/pin")
+def set_pin(data: PINSetIn, user: User = Depends(current_user), db: Session = Depends(db_dep)):
+    user.pin_hash = pwd.hash(data.pin)
+    db.commit()
+    return {"message":"PIN enabled/updated successfully","pin_enabled":True}
+
+@app.delete("/api/profile/pin")
+def remove_pin(user: User = Depends(current_user), db: Session = Depends(db_dep)):
+    user.pin_hash = None
+    db.commit()
+    return {"message":"PIN removed","pin_enabled":False}
+
+@app.post("/api/profile/verify-pin")
+def verify_pin(data: PINVerifyIn, user: User = Depends(current_user)):
+    if not user.pin_hash:
+        raise HTTPException(400,"PIN is not configured")
+    if not pwd.verify(data.pin, user.pin_hash):
+        raise HTTPException(401,"Incorrect PIN")
+    return {"verified":True}
+
+@app.get("/api/profile/activity")
+def profile_activity(user: User = Depends(current_user), db: Session = Depends(db_dep)):
+    complaints = db.query(Complaint).filter(Complaint.user_id==user.id).order_by(Complaint.created_at.desc()).all()
+    return {"complaints": [complaint_json(c) for c in complaints], "total":len(complaints), "recent": [complaint_json(c) for c in complaints[:10]]}
+
+@app.get("/api/profile/help")
+def profile_help():
+    return {"items":[
+        {"question":"How do I submit a complaint?","answer":"Open New Complaint, describe the issue, choose the category and department, add location if available, then submit."},
+        {"question":"How can I track my complaint?","answer":"Open My Issues to view your complaint reference and current status."},
+        {"question":"Can I use Jan Seva in my language?","answer":"Choose your preferred language from the language selector. Language availability depends on the current app configuration."},
+        {"question":"Is this an official government portal?","answer":"Jan Seva is a demonstration citizen-service project and is not an official government website."},
+    ]}
+
+@app.get("/api/profile/about")
+def profile_about():
+    return {"app_name":"Jan Seva Citizen Portal","version":app.version,"description":"Multilingual citizen-service demonstration platform for complaint submission and public-service guidance.","official_status":"Demonstration project; not an official government website."}
+
+@app.post("/api/auth/logout")
+def logout():
+    # JWT is stateless; client should securely discard its token.
+    return {"message":"Logged out. Please clear the saved access token on this device."}
+
+
+@app.get("/api/dashboard/summary")
+def dashboard_summary(user: User = Depends(current_user), db: Session = Depends(db_dep)):
+    rows = db.query(Complaint.status, func.count(Complaint.id)).filter(Complaint.user_id == user.id).group_by(Complaint.status).all()
+    counts = {str(status).lower().replace(" ", "_"): count for status, count in rows}
+    total = sum(counts.values())
+    pending = sum(v for k, v in counts.items() if k in {"submitted", "under_review", "pending"})
+    in_progress = sum(v for k, v in counts.items() if k in {"assigned", "in_progress", "under_inspection", "action_initiated"})
+    resolved = sum(v for k, v in counts.items() if k in {"resolved", "closed"})
+    supported = db.query(ComplaintSupport).filter(ComplaintSupport.user_id == user.id).count()
+    unread = db.query(CitizenNotification).filter(CitizenNotification.user_id == user.id, CitizenNotification.is_read == False).count()
+    return {"total": total, "pending": pending, "in_progress": in_progress, "resolved": resolved, "supported": supported, "unread_notifications": unread}
+
+@app.get("/api/complaints/{reference}/timeline")
+def complaint_timeline(reference: str, user: User = Depends(current_user), db: Session = Depends(db_dep)):
+    c = db.query(Complaint).filter(Complaint.reference == reference, Complaint.user_id == user.id).first()
+    if not c: raise HTTPException(404, "Complaint not found")
+    events = db.query(ComplaintEvent).filter(ComplaintEvent.complaint_id == c.id).order_by(ComplaintEvent.created_at.asc(), ComplaintEvent.id.asc()).all()
+    return {"complaint": complaint_json(c), "events": [{"event": e.event, "status": e.status, "remarks": e.remarks, "actor_role": e.actor_role, "created_at": e.created_at.isoformat() if e.created_at else None} for e in events]}
+
+@app.get("/api/complaints/{reference}/audit")
+def complaint_audit(reference: str, user: User = Depends(current_user), db: Session = Depends(db_dep)):
+    c = db.query(Complaint).filter(Complaint.reference == reference, Complaint.user_id == user.id).first()
+    if not c: raise HTTPException(404, "Complaint not found")
+    events = db.query(ComplaintEvent).filter(ComplaintEvent.complaint_id == c.id).order_by(ComplaintEvent.created_at.asc(), ComplaintEvent.id.asc()).all()
+    return [{"event": e.event, "status": e.status, "remarks": e.remarks, "created_at": e.created_at.isoformat() if e.created_at else None} for e in events]
+
+@app.get("/api/notifications")
+def list_notifications(user: User = Depends(current_user), db: Session = Depends(db_dep)):
+    items = db.query(CitizenNotification).filter(CitizenNotification.user_id == user.id).order_by(CitizenNotification.created_at.desc()).limit(100).all()
+    return [{"id": n.id, "title": n.title, "message": n.message, "kind": n.kind, "is_read": n.is_read, "created_at": n.created_at.isoformat() if n.created_at else None, "complaint_id": n.complaint_id} for n in items]
+
+@app.post("/api/notifications/{notification_id}/read")
+def mark_notification_read(notification_id: int, user: User = Depends(current_user), db: Session = Depends(db_dep)):
+    n = db.query(CitizenNotification).filter(CitizenNotification.id == notification_id, CitizenNotification.user_id == user.id).first()
+    if not n: raise HTTPException(404, "Notification not found")
+    n.is_read = True; db.commit()
+    return {"message": "Notification marked as read"}
+
+@app.post("/api/complaints/{reference}/feedback")
+def submit_feedback(reference: str, rating: int = Form(...), feedback: str = Form(""), user: User = Depends(current_user), db: Session = Depends(db_dep)):
+    if rating < 1 or rating > 5: raise HTTPException(400, "Rating must be between 1 and 5")
+    c = db.query(Complaint).filter(Complaint.reference == reference, Complaint.user_id == user.id).first()
+    if not c: raise HTTPException(404, "Complaint not found")
+    existing = db.query(ComplaintFeedback).filter_by(complaint_id=c.id, user_id=user.id).first()
+    if existing:
+        existing.rating = rating; existing.feedback = feedback.strip() or None
+    else:
+        db.add(ComplaintFeedback(complaint_id=c.id, user_id=user.id, rating=rating, feedback=feedback.strip() or None))
+    db.add(ComplaintEvent(complaint_id=c.id, event="Citizen feedback submitted", status=c.status, remarks="Feedback received", actor_role="citizen"))
+    db.commit()
+    return {"message": "Thank you for your feedback"}
+
+@app.get("/api/complaints/nearby")
+def nearby_complaints(latitude: float, longitude: float, radius_m: int = 1000, category: str = "All", user: User = Depends(current_user), db: Session = Depends(db_dep)):
+    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180): raise HTTPException(400,"Invalid coordinates")
+    open_statuses=["Submitted","Under Review","Assigned","In Progress"]
+    if radius_m not in [100, 500, 1000, 5000]: raise HTTPException(400, "Radius must be 100, 500, 1000 or 5000 metres")
+    query=db.query(Complaint).filter(Complaint.status.in_(open_statuses),Complaint.latitude.isnot(None),Complaint.longitude.isnot(None))
+    if category.strip().lower() not in ["all", ""]: query=query.filter(Complaint.category.ilike(category.strip()))
+    candidates=query.all()
+    results=[]
+    for c in candidates:
+        distance=haversine_m(latitude,longitude,c.latitude,c.longitude)
+        if distance<=radius_m:
+            results.append({"reference":c.reference,"title":c.title,"category":c.category,"department":c.department,"description":c.description[:220],"status":c.status,"distance_m":round(distance),"support_count":support_count(db,c.id),"supported_by_me":db.query(ComplaintSupport).filter_by(complaint_id=c.id,user_id=user.id).first() is not None,"created_at":c.created_at.isoformat() if c.created_at else None})
+    results.sort(key=lambda x:x["distance_m"])
+    return {"radius_m":radius_m,"matches":results}
+
+@app.post("/api/complaints/{reference}/support")
+def support_complaint(reference: str, user: User = Depends(current_user), db: Session = Depends(db_dep)):
+    c=db.query(Complaint).filter(Complaint.reference==reference).first()
+    if not c: raise HTTPException(404,"Complaint not found")
+    if c.status not in ["Submitted","Under Review","Assigned","In Progress"]: raise HTTPException(400,"This complaint is no longer open for support")
+    if db.query(ComplaintSupport).filter_by(complaint_id=c.id,user_id=user.id).first():
+        return {"message":"You have already supported this complaint","support_count":support_count(db,c.id),"supported":True}
+    db.add(ComplaintSupport(complaint_id=c.id,user_id=user.id))
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        return {"message":"You have already supported this complaint","support_count":support_count(db,c.id),"supported":True}
+    return {"message":"Your support was recorded","support_count":support_count(db,c.id),"supported":True}
+
+@app.post("/api/complaints")
+def create_complaint(data: ComplaintIn, user: User = Depends(current_user), db: Session = Depends(db_dep)):
+    if (data.latitude is None) != (data.longitude is None): raise HTTPException(400,"Latitude and longitude must be supplied together")
+    c = Complaint(reference="JS-"+uuid.uuid4().hex[:10].upper(), user_id=user.id, **data.model_dump())
+    db.add(c); db.flush()
+    db.add(ComplaintEvent(complaint_id=c.id, event="Complaint submitted", status=c.status, remarks="Complaint received by JanSeva", actor_role="citizen"))
+    db.add(CitizenNotification(user_id=user.id, complaint_id=c.id, title="Complaint submitted", message=f"Your complaint {c.reference} has been registered.", kind="success"))
+    db.commit(); db.refresh(c)
+    return complaint_json(c)
+
+@app.post("/api/complaints/{reference}/media")
+async def upload_media(reference: str, file: UploadFile = File(...), user: User = Depends(current_user), db: Session = Depends(db_dep)):
+    c=db.query(Complaint).filter(Complaint.reference==reference, Complaint.user_id==user.id).first()
+    if not c: raise HTTPException(404,"Complaint not found")
+    if file.content_type not in ["image/jpeg","image/png","image/webp"]: raise HTTPException(400,"Only JPG, PNG or WEBP images are allowed")
+    content=await file.read()
+    if len(content)>5*1024*1024: raise HTTPException(400,"Image must be 5 MB or smaller")
+    name=f"{uuid.uuid4().hex}{Path(file.filename or 'evidence').suffix.lower()}"; path=UPLOAD_DIR/name; path.write_bytes(content)
+    c.media_path=str(path); db.commit(); return {"message":"Evidence uploaded","filename":name}
+
+@app.get("/api/complaints")
+def list_complaints(user: User = Depends(current_user), db: Session = Depends(db_dep)):
+    items=db.query(Complaint).filter(Complaint.user_id==user.id).order_by(Complaint.created_at.desc()).all()
+    return [complaint_json(c) for c in items]
+
+@app.get("/api/complaints/{reference}")
+def get_complaint(reference: str, user: User = Depends(current_user), db: Session = Depends(db_dep)):
+    c=db.query(Complaint).filter(Complaint.reference==reference, Complaint.user_id==user.id).first()
+    if not c: raise HTTPException(404,"Complaint not found")
+    return complaint_json(c)
+
+
+
+@app.post("/api/ai/assist")
+def ai_assist(data: AIIn, user: User = Depends(current_user)):
+    import time
+
+    try:
+        api_key = os.getenv("GEMINI_API_KEY")
+        if not api_key:
+            raise ValueError("GEMINI_API_KEY is not configured")
+
+        client = genai.Client(api_key=api_key)
+
+        languages = {
+            "en": "English",
+            "kn": "Kannada",
+            "ta": "Tamil",
+            "te": "Telugu",
+            "ml": "Malayalam",
+            "hi": "Hindi"
+        }
+
+        language = languages.get(data.language, "English")
+        message = data.message.strip()
+
+        if len(message) < 2:
+            return {
+                "answer": "Please explain your question in a few words.",
+                "suggested_department": "General Civic Services",
+                "disclaimer": "AI suggestions are informational."
+            }
+
+        instructions = f"""
+You are JanSeva AI, a helpful Indian citizen services assistant.
+
+Reply ONLY in {language}.
+Use simple, friendly, conversational language.
+
+Your responsibilities:
+- Guide citizens about government and civic services.
+- Explain birth and death certificate procedures.
+- Help with roads, potholes, water, electricity, garbage,
+  drainage, streetlights and public facilities.
+- Explain how citizens can submit and track complaints.
+- Ask one relevant question at a time.
+- Understand spelling mistakes and incomplete sentences.
+- Ask for the city or district when local instructions are needed.
+- Never invent fees, links, deadlines or official rules.
+- Never claim a complaint or certificate has been submitted.
+- Keep answers clear and reasonably short.
+"""
+
+        # Configure GEMINI_MODEL in backend/.env to a model enabled for your API key.
+        models = [os.getenv("GEMINI_MODEL", "gemini-2.5-flash")]
+
+        response = None
+        last_error = None
+
+        for model in models:
+            for attempt in range(2):
+                try:
+                    response = client.models.generate_content(
+                        model=model,
+                        contents=message,
+                        config={
+                            "system_instruction": instructions,
+                            "max_output_tokens": 400
+                        }
+                    )
+
+                    if response.text and response.text.strip():
+                        break
+
+                    raise ValueError("Empty Gemini response")
+
+                except Exception as exc:
+                    last_error = exc
+                    print(
+                        f"Gemini model {model}, "
+                        f"attempt {attempt + 1} failed: {exc}"
+                    )
+
+                    if attempt == 0:
+                        time.sleep(2)
+
+            if response and response.text and response.text.strip():
+                break
+
+            response = None
+
+        if not response:
+            raise RuntimeError(
+                f"All Gemini models failed: {last_error}"
+            )
+
+        answer = response.text.strip()
+        msg = message.lower()
+
+        if any(x in msg for x in [
+            "birth certificate", "newborn", "birth registration",
+            "death certificate", "ಜನನ ಪ್ರಮಾಣಪತ್ರ", "ಜನನ"
+        ]):
+            dept = "Birth & Death Registration"
+        elif any(x in msg for x in [
+            "pothole", "road", "ರಸ್ತೆ", "सड़क"
+        ]):
+            dept = "Roads & Infrastructure"
+        elif any(x in msg for x in [
+            "water", "leak", "ನೀರು", "पानी"
+        ]):
+            dept = "Water Supply"
+        elif any(x in msg for x in [
+            "garbage", "waste", "ಕಸ", "कचरा"
+        ]):
+            dept = "Sanitation"
+        elif any(x in msg for x in [
+            "electricity", "power", "streetlight", "ವಿದ್ಯುತ್"
+        ]):
+            dept = "Electricity"
+        elif any(x in msg for x in [
+            "drainage", "sewage", "ನೀರು ಹರಿವು"
+        ]):
+            dept = "Drainage"
+        else:
+            dept = "General Civic Services"
+
+        return {
+            "answer": answer,
+            "suggested_department": dept,
+            "disclaimer": (
+                "AI suggestions are informational. "
+                "Official authorities make final decisions."
+            )
+        }
+
+    except Exception as e:
+        print("JanSeva AI Error:", str(e))
+        raise HTTPException(
+            status_code=503,
+            detail="JanSeva AI is temporarily unavailable. Please try again."
+        )

@@ -1,0 +1,32 @@
+﻿# Python environments
+.venv/
+.venv_new/
+venv/
+__pycache__/
+*.py[cod]
+
+# Node dependencies
+node_modules/
+dist/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Certificates
+certs/
+*.pem
+*.key
+*.crt
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Uploads and editor files
+uploads/
+.vscode/
+.DS_Store
+Thumbs.db
