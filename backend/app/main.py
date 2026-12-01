@@ -318,8 +318,7 @@ async def reverse_geocode(latitude: float, longitude: float):
 @app.post("/api/auth/register")
 def register(data: RegisterIn, db: Session = Depends(db_dep)):
     verify_captcha(data.captcha_token)
-    if APP_ENV == "production" and os.getenv("AWS_SNS_ENABLED", "false").lower() != "true":
-        raise HTTPException(503, "Production OTP delivery is not configured. Contact the portal operator.")
+    
     if db.query(User).filter(User.phone == data.phone).first(): raise HTTPException(409, "Mobile number already registered")
     user = User(name=data.name.strip(), phone=data.phone.strip(), email=str(data.email) if data.email else None, password_hash=pwd.hash(data.password), preferred_language=data.language)
     db.add(user); db.commit(); db.refresh(user)
@@ -370,8 +369,7 @@ def forgot_password(data: ForgotPasswordIn, db: Session = Depends(db_dep)):
     generic = {"message":"If this mobile number is registered, a recovery OTP has been sent."}
     if not user or not user.phone_verified:
         return generic
-    if APP_ENV == "production" and os.getenv("AWS_SNS_ENABLED", "false").lower() != "true":
-        raise HTTPException(503, "Password recovery SMS is not configured. Contact the portal operator.")
+ 
     code = f"{secrets.randbelow(1000000):06d}"
     challenge = db.query(OTPChallenge).filter(OTPChallenge.phone == user.phone).first()
     expiry = datetime.utcnow() + timedelta(minutes=int(os.getenv("OTP_EXPIRY_MINUTES", "5")))
