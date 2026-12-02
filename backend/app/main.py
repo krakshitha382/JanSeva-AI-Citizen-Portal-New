@@ -344,7 +344,7 @@ def register(data: RegisterIn, db: Session = Depends(db_dep)):
     else:
         print(f"[JAN SEVA DEV OTP] {data.phone}: {code}")
     result = {"message":"Registration created. Verify the OTP sent to your mobile.","phone":data.phone}
-    if APP_ENV == "development" and os.getenv("DEV_RETURN_OTP", "true").lower() == "true": result["dev_otp"] = code
+    if os.getenv("DEMO_MODE", "false").lower() == "true": result["dev_otp"] = code
     return result
 
 @app.post("/api/auth/verify-otp")
