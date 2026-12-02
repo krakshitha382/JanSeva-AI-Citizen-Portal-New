@@ -30,6 +30,7 @@ type Nearby = {
   title: string;
   category: string;
   department: string;
+  description: string;
   status: string;
   distance_m: number;
   support_count: number;
