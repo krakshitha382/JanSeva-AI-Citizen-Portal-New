@@ -182,9 +182,12 @@ class ComplaintIn(BaseModel):
     longitude: Optional[float] = None
     address: Optional[str] = None
 
+
 class AIIn(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     language: str = "en"
+    history: list[dict] = Field(default_factory=list)
+
 
 class LanguageIn(BaseModel):
     language: str
@@ -564,21 +567,65 @@ def submit_feedback(reference: str, rating: int = Form(...), feedback: str = For
     return {"message": "Thank you for your feedback"}
 
 @app.get("/api/complaints/nearby")
-def nearby_complaints(latitude: float, longitude: float, radius_m: int = 1000, category: str = "All", user: User = Depends(current_user), db: Session = Depends(db_dep)):
-    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180): raise HTTPException(400,"Invalid coordinates")
-    open_statuses=["Submitted","Under Review","Assigned","In Progress"]
-    if radius_m not in [100, 500, 1000, 5000]: raise HTTPException(400, "Radius must be 100, 500, 1000 or 5000 metres")
-    query=db.query(Complaint).filter(Complaint.status.in_(open_statuses),Complaint.latitude.isnot(None),Complaint.longitude.isnot(None))
-    if category.strip().lower() not in ["all", ""]: query=query.filter(Complaint.category.ilike(category.strip()))
-    candidates=query.all()
-    results=[]
-    for c in candidates:
-        distance=haversine_m(latitude,longitude,c.latitude,c.longitude)
-        if distance<=radius_m:
-            results.append({"reference":c.reference,"title":c.title,"category":c.category,"department":c.department,"description":c.description[:220],"status":c.status,"distance_m":round(distance),"support_count":support_count(db,c.id),"supported_by_me":db.query(ComplaintSupport).filter_by(complaint_id=c.id,user_id=user.id).first() is not None,"created_at":c.created_at.isoformat() if c.created_at else None})
-    results.sort(key=lambda x:x["distance_m"])
-    return {"radius_m":radius_m,"matches":results}
+def nearby_complaints(
+    latitude: float,
+    longitude: float,
+    radius_m: int = 1000,
+    category: str = "All",
+    user: User = Depends(current_user),
+    db: Session = Depends(db_dep)
+):
+    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+        raise HTTPException(400, "Invalid coordinates")
 
+    open_statuses = ["Submitted", "Under Review", "Assigned", "In Progress"]
+
+    if radius_m not in [100, 500, 1000, 5000]:
+        raise HTTPException(400, "Radius must be 100, 500, 1000 or 5000 metres")
+
+    query = db.query(Complaint).filter(
+        Complaint.status.in_(open_statuses),
+        Complaint.latitude.isnot(None),
+        Complaint.longitude.isnot(None)
+    )
+
+    if category.strip().lower() not in ["all", ""]:
+        query = query.filter(Complaint.category.ilike(category.strip()))
+
+    candidates = query.all()
+    results = []
+
+    for c in candidates:
+        distance = haversine_m(
+            latitude, longitude, c.latitude, c.longitude
+        )
+
+        if distance <= radius_m:
+            results.append({
+                "reference": c.reference,
+                "title": c.title,
+                "category": c.category,
+                "department": c.department,
+                "description": c.description[:220],
+                "status": c.status,
+                "distance_m": round(distance),
+                "support_count": support_count(db, c.id),
+                "supported_by_me": db.query(ComplaintSupport).filter_by(
+                    complaint_id=c.id,
+                    user_id=user.id
+                ).first() is not None,
+                "media_url": (
+                    "/uploads/" + Path(c.media_path).name
+                    if c.media_path else None
+                ),
+                "created_at": (
+                    c.created_at.isoformat()
+                    if c.created_at else None
+                )
+            })
+
+    results.sort(key=lambda x: x["distance_m"])
+    return {"radius_m": radius_m, "matches": results}
 @app.post("/api/complaints/{reference}/support")
 def support_complaint(reference: str, user: User = Depends(current_user), db: Session = Depends(db_dep)):
     c=db.query(Complaint).filter(Complaint.reference==reference).first()
@@ -624,6 +671,40 @@ def get_complaint(reference: str, user: User = Depends(current_user), db: Sessio
     c=db.query(Complaint).filter(Complaint.reference==reference, Complaint.user_id==user.id).first()
     if not c: raise HTTPException(404,"Complaint not found")
     return complaint_json(c)
+@app.post("/api/complaints/{reference}/withdraw")
+def withdraw_complaint(
+    reference: str,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_dep)
+):
+    complaint = db.query(Complaint).filter(
+        Complaint.reference == reference,
+        Complaint.user_id == user.id
+    ).first()
+
+    if not complaint:
+        raise HTTPException(404, "Complaint not found")
+
+    if complaint.status != "Submitted":
+        raise HTTPException(
+            400,
+            "Only complaints that have not yet been processed can be withdrawn."
+        )
+
+    complaint.status = "Withdrawn"
+
+    db.add(ComplaintEvent(
+        complaint_id=complaint.id,
+        event="Complaint withdrawn",
+        status="Withdrawn",
+        remarks="Complaint withdrawn by the citizen.",
+        actor_role="citizen"
+    ))
+
+    db.commit()
+
+    return {"message": "Complaint withdrawn successfully"}
+
 
 
 
@@ -632,12 +713,15 @@ def ai_assist(data: AIIn, user: User = Depends(current_user)):
     import time
 
     try:
+        # 1. Check Gemini API configuration
         api_key = os.getenv("GEMINI_API_KEY")
+
         if not api_key:
             raise ValueError("GEMINI_API_KEY is not configured")
 
         client = genai.Client(api_key=api_key)
 
+        # 2. Supported languages
         languages = {
             "en": "English",
             "kn": "Kannada",
@@ -657,6 +741,29 @@ def ai_assist(data: AIIn, user: User = Depends(current_user)):
                 "disclaimer": "AI suggestions are informational."
             }
 
+        # 3. Read previous conversation messages
+        conversation_history = data.history[-10:]
+
+        history_messages = []
+
+        for item in conversation_history:
+            if not isinstance(item, dict):
+                continue
+
+            role = item.get("role")
+            content = item.get("content")
+
+            if role in ["user", "assistant"] and isinstance(content, str):
+                content = content.strip()
+
+                if content:
+                    history_messages.append(
+                        f"{role}: {content[:2000]}"
+                    )
+
+        conversation_context = "\n".join(history_messages)
+
+        # 4. JanSeva AI instructions
         instructions = f"""
 You are JanSeva AI, a helpful Indian citizen services assistant.
 
@@ -671,86 +778,149 @@ Your responsibilities:
 - Explain how citizens can submit and track complaints.
 - Ask one relevant question at a time.
 - Understand spelling mistakes and incomplete sentences.
+- Remember information provided earlier in the conversation.
+- Do not ask for the city again if the citizen has already provided it.
+- Continue the existing conversation instead of starting a new greeting.
 - Ask for the city or district when local instructions are needed.
 - Never invent fees, links, deadlines or official rules.
 - Never claim a complaint or certificate has been submitted.
 - Keep answers clear and reasonably short.
 """
 
-        # Configure GEMINI_MODEL in backend/.env to a model enabled for your API key.
-        models = [os.getenv("GEMINI_MODEL", "gemini-2.5-flash")]
+        # 5. Prepare the complete message
+        if conversation_context:
+            gemini_message = (
+                f"Previous conversation:\n"
+                f"{conversation_context}\n\n"
+                f"Current citizen message:\n{message}"
+            )
+        else:
+            gemini_message = message
+
+        # 6. Configure Gemini model
+        model = os.getenv(
+            "GEMINI_MODEL",
+            "gemini-3.1-flash-lite"
+        )
 
         response = None
         last_error = None
 
-        for model in models:
-            for attempt in range(2):
-                try:
-                    response = client.models.generate_content(
-                        model=model,
-                        contents=message,
-                        config={
-                            "system_instruction": instructions,
-                            "max_output_tokens": 400
-                        }
-                    )
+        # 7. Retry Gemini requests
+        response = None
+        last_error = None
 
-                    if response.text and response.text.strip():
-                        break
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(
+                    model=model,
+                    contents=gemini_message,
+                    config={
+                        "system_instruction": instructions,
+                        "max_output_tokens": 400
+                    }
+                )
 
-                    raise ValueError("Empty Gemini response")
+                if response.text and response.text.strip():
+                    break
 
-                except Exception as exc:
-                    last_error = exc
-                    print(
-                        f"Gemini model {model}, "
-                        f"attempt {attempt + 1} failed: {exc}"
-                    )
+                raise ValueError("Empty Gemini response")
 
-                    if attempt == 0:
-                        time.sleep(2)
+            except Exception as exc:
+                last_error = exc
+                response = None
 
-            if response and response.text and response.text.strip():
-                break
+                error_text = str(exc).lower()
 
-            response = None
+                print(
+                    f"Gemini model {model}, "
+                    f"attempt {attempt + 1} failed: {exc}"
+                )
 
-        if not response:
+                # Retry only temporary errors
+                temporary_error = (
+                    "503" in error_text
+                    or "429" in error_text
+                    or "unavailable" in error_text
+                    or "resource_exhausted" in error_text
+                )
+
+                if not temporary_error or attempt == 2:
+                    break
+
+                # Wait longer between retries
+                wait_time = 5 * (2 ** attempt)
+                time.sleep(wait_time)
+
+        if not response or not response.text:
             raise RuntimeError(
-                f"All Gemini models failed: {last_error}"
+                f"Gemini request failed: {last_error}"
             )
-
+                # 8. Extract AI answer
         answer = response.text.strip()
-        msg = message.lower()
 
+        # Include earlier conversation for department detection
+        msg = (
+            conversation_context + "\n" + message
+        ).lower()
+
+        # 9. Identify suggested department
         if any(x in msg for x in [
-            "birth certificate", "newborn", "birth registration",
-            "death certificate", "ಜನನ ಪ್ರಮಾಣಪತ್ರ", "ಜನನ"
+            "birth certificate",
+            "newborn",
+            "birth registration",
+            "death certificate",
+            "ಜನನ ಪ್ರಮಾಣಪತ್ರ",
+            "ಜನನ"
         ]):
             dept = "Birth & Death Registration"
+
         elif any(x in msg for x in [
-            "pothole", "road", "ರಸ್ತೆ", "सड़क"
+            "pothole",
+            "potholes",
+            "pathhole",
+            "road",
+            "road damage",
+            "ರಸ್ತೆ",
+            "सड़क"
         ]):
             dept = "Roads & Infrastructure"
+
         elif any(x in msg for x in [
-            "water", "leak", "ನೀರು", "पानी"
+            "water",
+            "leak",
+            "ನೀರು",
+            "पानी"
         ]):
             dept = "Water Supply"
+
         elif any(x in msg for x in [
-            "garbage", "waste", "ಕಸ", "कचरा"
+            "garbage",
+            "waste",
+            "ಕಸ",
+            "कचरा"
         ]):
             dept = "Sanitation"
+
         elif any(x in msg for x in [
-            "electricity", "power", "streetlight", "ವಿದ್ಯುತ್"
+            "electricity",
+            "power",
+            "streetlight",
+            "ವಿದ್ಯುತ್"
         ]):
             dept = "Electricity"
+
         elif any(x in msg for x in [
-            "drainage", "sewage", "ನೀರು ಹರಿವು"
+            "drainage",
+            "sewage",
+            "ನೀರು ಹರಿವು"
         ]):
             dept = "Drainage"
+
         else:
             dept = "General Civic Services"
 
+        # 10. Return response to frontend
         return {
             "answer": answer,
             "suggested_department": dept,
@@ -762,6 +932,7 @@ Your responsibilities:
 
     except Exception as e:
         print("JanSeva AI Error:", str(e))
+
         raise HTTPException(
             status_code=503,
             detail="JanSeva AI is temporarily unavailable. Please try again."

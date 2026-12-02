@@ -1,5 +1,4 @@
-
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { officialServices } from './services';
 
 import {
@@ -20,6 +19,7 @@ type Complaint = {
   department: string;
   category: string;
   status: string;
+  media_url?: string | null;
   latitude?: number;
   longitude?: number;
   created_at: string;
@@ -34,6 +34,7 @@ type Nearby = {
   distance_m: number;
   support_count: number;
   supported_by_me: boolean;
+  media_url?: string | null;
   created_at: string;
 };
 
@@ -331,6 +332,7 @@ const [profileLoading, setProfileLoading] = useState(false);
   const [chatBusy, setChatBusy] = useState(false);
   const [question, setQuestion] = useState('');
   const [listening, setListening] = useState(false);
+  const recognitionRef = useRef<any>(null);
   const [voiceError, setVoiceError] = useState('');
 
   const call = async (path: string, options: any = {}) => {
@@ -578,6 +580,7 @@ setSummary(s);
     try {
       const q = new URLSearchParams({ latitude: coords.latitude, longitude: coords.longitude, radius_m: radius, category });
       const d = await call('/api/complaints/nearby?' + q.toString());
+      console.log("NEARBY COMPLAINTS:", d.matches);
       setNearby(d.matches || []);
     } catch (e: any) {
       setError(e.message || 'Unable to load nearby complaints.');
@@ -608,7 +611,24 @@ setSummary(s);
     setPage('audit');
     try { const events = await call(`/api/complaints/${reference}/timeline`); setAuditEvents(events.events || []); }
     catch (e: any) { setError(e.message || 'Unable to load complaint history.'); setAuditEvents([]); }
-  };
+  };const withdrawComplaint = async (reference: string) => {
+  const confirmed = window.confirm(
+    "Are you sure you want to withdraw this complaint?"
+  );
+
+  if (!confirmed) return;
+
+  try {
+    await call(`/api/complaints/${reference}/withdraw`, {
+      method: 'POST'
+    });
+
+    alert("Complaint withdrawn successfully.");
+    await refresh();
+  } catch (e: any) {
+    alert(e.message || "Unable to withdraw complaint.");
+  }
+};
 
   const supportNearby = async (reference: string) => {
     try {
@@ -692,7 +712,8 @@ setSummary(s);
     }
   };
 
-  const speak = (text: string) => {
+  
+const speak = (text: string) => {
   if (!('speechSynthesis' in window)) {
     setVoiceError('Voice output is not supported in this browser.');
     return;
@@ -701,22 +722,27 @@ setSummary(s);
   window.speechSynthesis.cancel();
 
   const locale = voiceLanguages[lang];
+  const languageCode = lang.toLowerCase();
+
   const voices = window.speechSynthesis.getVoices();
 
-  const voice = voices.find(v =>
-    v.lang.toLowerCase() === locale.toLowerCase()
-  );
-
-  if (!voice) {
-    setVoiceError(
-      `No ${locale} voice is available on this device. Please try another browser or device.`
-    );
-    return;
-  }
+  // First try the exact language, then any voice
+  // supporting the selected language.
+  const voice =
+    voices.find(v => v.lang.toLowerCase() === locale.toLowerCase()) ||
+    voices.find(v => v.lang.toLowerCase().startsWith(languageCode + '-')) ||
+    voices.find(v => v.lang.toLowerCase() === languageCode) ||
+    voices.find(v => v.default) ||
+    null;
 
   const utterance = new SpeechSynthesisUtterance(text);
-  utterance.lang = locale;
-  utterance.voice = voice;
+
+  utterance.lang = voice?.lang || locale;
+
+  if (voice) {
+    utterance.voice = voice;
+  }
+
   utterance.rate = 0.9;
 
   utterance.onerror = () => {
@@ -724,76 +750,131 @@ setSummary(s);
   };
 
   setVoiceError('');
-  window.speechSynthesis.speak(utterance);
 
-  };
+  window.speechSynthesis.speak(utterance);
+};
+
 
   const startVoice = (target: 'complaint' | 'assistant') => {
-    setVoiceError('');
+  setVoiceError('');
 
-    const W = window as any;
-    const SR = W.SpeechRecognition || W.webkitSpeechRecognition;
+  const W = window as any;
+  const SR = W.SpeechRecognition || W.webkitSpeechRecognition;
 
-    if (!SR) {
-      setVoiceError('Voice input is not supported in this browser. Try Chrome.');
+  if (!SR) {
+    setVoiceError('Voice input is not supported. Please use Google Chrome.');
+    return;
+  }
+
+  const rec = new SR();
+  let finalTranscript = '';
+
+  rec.continuous = false;
+  rec.lang = voiceLanguages[lang];
+  rec.interimResults = false;
+  rec.maxAlternatives = 1;
+
+  rec.onstart = () => {
+    setListening(true);
+  };
+
+  rec.onresult = (ev: any) => {
+    for (let i = ev.resultIndex; i < ev.results.length; i++) {
+      if (ev.results[i].isFinal) {
+        finalTranscript += ev.results[i][0].transcript + ' ';
+      }
+    }
+  };
+
+  rec.onerror = (ev: any) => {
+    setListening(false);
+    setVoiceError('Voice recognition error: ' + ev.error);
+  };
+
+  rec.onend = () => {
+    setListening(false);
+
+    const text = finalTranscript.trim();
+
+    if (!text) {
+      setVoiceError('No speech was detected. Please try again.');
       return;
     }
 
-    const rec = new SR();
-    rec.lang = voiceLanguages[lang];
-    rec.interimResults = false;
-    rec.maxAlternatives = 1;
+    if (target === 'complaint') {
+      setForm(f => ({
+        ...f,
+        description: f.description ? f.description + ' ' + text : text,
+        title: f.title || text.slice(0, 70)
+      }));
+    } else {
+      setQuestion(text);
+    }
+  };
 
-    rec.onstart = () => setListening(true);
+  rec.start();
+};
 
-    rec.onerror = (ev: any) => {
-      setListening(false);
-      setVoiceError('Voice recognition error: ' + (ev.error || 'Please try again'));
-    };
+const askAI = async (e: any) => {
+  e.preventDefault();
 
-    rec.onend = () => setListening(false);
+  if (!question.trim()) return;
 
-    rec.onresult = (ev: any) => {
-      const text = ev.results[0][0].transcript;
+  const q = question.trim();
 
-      if (target === 'complaint') {
-        setForm(f => ({
-          ...f,
-          description: f.description ? f.description + ' ' + text : text,
-          title: f.title || text.slice(0, 70)
-        }));
-      } else {
-        setQuestion(text);
+  setQuestion('');
+  setChatBusy(true);
 
-        setTimeout(() => {
-          const form = document.querySelector('.janseva-chat-compose') as HTMLFormElement | null;
-          form?.requestSubmit();
-        }, 100);
+  try {
+    // Convert previous messages into backend history format
+    const history = chat.flatMap(item => [
+      {
+        role: 'user',
+        content: item.q
+      },
+      {
+        role: 'assistant',
+        content: item.a
       }
-    };
+    ]);
 
-    rec.start();
-  };
+    // Send current question and previous conversation
+    const d = await call('/api/ai/assist', {
+      method: 'POST',
+      body: JSON.stringify({
+        message: q,
+        language: lang,
+        history: history.slice(-10)
+      })
+    });
 
-  const askAI = async (e: any) => {
-    e.preventDefault();
+    // Save the new conversation
+    setChat(previous => [
+      ...previous,
+      {
+        q,
+        a: d.answer || 'I could not create an answer. Please try again.'
+      }
+    ]);
 
-    if (!question.trim()) return;
+    if (d.answer) {
+      speak(d.answer);
+    }
 
-    const q = question;
-    setQuestion('');
-    setChatBusy(true);
-    try {
-      const d = await call('/api/ai/assist', {
-        method: 'POST',
-        body: JSON.stringify({ message: q, language: lang })
-      });
-      setChat(x => [...x, { q, a: d.answer || 'I could not create an answer. Please try again.' }]);
-      if (d.answer) speak(d.answer);
-    } catch (e: any) {
-      setChat(x => [...x, { q, a: `JanSeva AI is unavailable right now: ${e.message}. Please check the backend and GEMINI_API_KEY configuration, then try again.` }]);
-    } finally { setChatBusy(false); }
-  };
+  } catch (e: any) {
+    setChat(previous => [
+      ...previous,
+      {
+        q,
+        a: `JanSeva AI is unavailable right now: ${e.message}. Please check the backend and GEMINI_API_KEY configuration, then try again.`
+      }
+    ]);
+
+  } finally {
+    setChatBusy(false);
+  }
+};
+
 
   const logout = () => {
     localStorage.removeItem('token');
@@ -1301,6 +1382,32 @@ setSummary(s);
                         </div>
 
                         <small>{n.department} · {n.status}</small>
+                        {n.media_url && (
+  <div style={{ marginTop: 12, marginBottom: 12 }}>
+    <img
+      src={`http://127.0.0.1:8000${n.media_url}`}
+      alt="Complaint evidence"
+      style={{
+        width: "100%",
+        maxWidth: 150,
+        height: 110,
+        objectFit: "cover",
+        borderRadius: 12,
+        border: "1px solid #eadbd7",
+        cursor: "pointer"
+      }}
+      onClick={() =>
+        window.open(
+          `http://127.0.0.1:8000${n.media_url}`,
+          "_blank"
+        )
+      }
+    />
+    <p style={{ fontSize: 12, color: "#777", marginTop: 5 }}>
+      Complaint evidence · Click to enlarge
+    </p>
+  </div>
+)}
 
                         <div className="nearby-actions">
                           <span>👥 {n.support_count} citizens support this</span>
@@ -1357,7 +1464,12 @@ setSummary(s);
               </button>
             </div>
 
-            <ComplaintList items={complaints} empty={t.noComplaints} onAudit={openAudit} />
+            <ComplaintList
+  items={complaints.filter(c => c.status !== "Withdrawn")}
+  empty={t.noComplaints}
+  onAudit={openAudit}
+  onDelete={withdrawComplaint}
+/>
           </section>
         )}
 
@@ -1372,7 +1484,31 @@ setSummary(s);
               <button className="outline" type="button" disabled={!nearbyCoords.latitude || nearbyLoading} onClick={()=>loadNearby()}>Refresh</button>
             </div>
             {nearbyCoords.latitude && <p className="muted">Location: {Number(nearbyCoords.latitude).toFixed(5)}, {Number(nearbyCoords.longitude).toFixed(5)}</p>}
-            {nearbyLoading ? <p className="muted">Loading nearby reports…</p> : !nearbyCoords.latitude ? <div className="empty-state">Share your location to find public complaints nearby. Location permission is used only for this search.</div> : nearby.length===0 ? <div className="empty-state">No open complaints found within this radius.</div> : <div className="complaint-list">{nearby.map(n=><article className="nearby-card" key={n.reference}><div className="nearby-card-top"><b>{n.title}</b><span>{n.distance_m} m away</span></div><p>{n.description}</p><small>{n.category} · {n.department} · {n.status}</small><div className="nearby-actions"><span>👥 {n.support_count} supporters</span><button type="button" disabled={n.supported_by_me} className={n.supported_by_me?'support-btn supported':'support-btn'} onClick={()=>supportNearby(n.reference)}>{n.supported_by_me?'Supported ✓':"I'm facing this too"}</button></div></article>)}</div>}
+            {nearbyLoading ? <p className="muted">Loading nearby reports…</p> : !nearbyCoords.latitude ? <div className="empty-state">Share your location to find public complaints nearby. Location permission is used only for this search.</div> : nearby.length===0 ? <div className="empty-state">No open complaints found within this radius.</div> : <div className="complaint-list">{nearby.map(n=><article className="nearby-card" key={n.reference}><div className="nearby-card-top"><b>{n.title}</b><span>{n.distance_m} m away</span></div><p>{n.description}</p><small>{n.category} · {n.department} · {n.status}</small>{n.media_url && (
+  <div style={{ margin: "12px 0" }}>
+    <img
+      src={`http://127.0.0.1:8000${n.media_url}`}
+      alt="Complaint evidence"
+      style={{
+        width: "100%",
+        maxWidth: 220,
+        height: 150,
+        objectFit: "cover",
+        borderRadius: 12,
+        border: "1px solid #eadbd7"
+      }}
+      onClick={() =>
+        window.open(
+          `http://127.0.0.1:8000${n.media_url}`,
+          "_blank"
+        )
+      }
+    />
+    <p style={{ fontSize: 12, color: "#777" }}>
+      Complaint evidence · Click to enlarge
+    </p>
+  </div>
+)}<div className="nearby-actions"><span>👥 {n.support_count} supporters</span><button type="button" disabled={n.supported_by_me} className={n.supported_by_me?'support-btn supported':'support-btn'} onClick={()=>supportNearby(n.reference)}>{n.supported_by_me?'Supported ✓':"I'm facing this too"}</button></div></article>)}</div>}
             <p className="privacy-note">Nearby results use complaint coordinates saved with the report. Approximate distances are calculated by the server.</p>
           </section>
         )}
@@ -1810,7 +1946,7 @@ function Action({ icon, title, desc, onClick }: any) {
   );
 }
 
-function ComplaintList({ items, empty, onAudit }: any) {
+function ComplaintList({ items, empty, onAudit, onDelete }: any) {
   if (!items.length) {
     return (
       <div className="empty">
@@ -1834,7 +1970,49 @@ function ComplaintList({ items, empty, onAudit }: any) {
           <b>{c.title}</b>
           <p>{c.department}</p>
           <small>{new Date(c.created_at).toLocaleString()}</small>
+          {c.media_url && (
+  <div style={{ marginTop: 14 }}>
+    <img
+      src={`http://127.0.0.1:8000${c.media_url}`}
+      alt="Complaint evidence"
+      style={{
+        width: "100%",
+        maxWidth: 320,
+        height: 190,
+        objectFit: "cover",
+        borderRadius: 12,
+        border: "1px solid #eadbd7",
+        cursor: "pointer"
+      }}
+      onClick={() =>
+        window.open(
+          `http://127.0.0.1:8000${c.media_url}`,
+          "_blank"
+        )
+      }
+    />
+    <p style={{ fontSize: 13, color: "#777", marginTop: 5 }}>
+      Complaint photo · Click to view full size
+    </p>
+  </div>
+)}
           <button type="button" className="outline" style={{marginTop:10}} onClick={() => onAudit(c.reference)}><History size={14}/> Track & view audit</button>
+          {c.status === "Submitted" && onDelete && (
+  <button
+    type="button"
+    className="outline"
+    style={{
+      marginTop: 10,
+      marginLeft: 8,
+      color: "#dc2626",
+      borderColor: "#dc2626"
+    }}
+    onClick={() => onDelete(c.reference)}
+    title="Withdraw complaint"
+  >
+    <Trash2 size={14} /> Withdraw
+  </button>
+)}
 
           {c.latitude && c.longitude && (
             <div className="map-link">

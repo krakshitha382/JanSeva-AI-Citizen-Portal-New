@@ -115,7 +115,7 @@ No cloud resource is created, no deployment is performed and no paid service is 
 ## Password recovery and AI setup (updated)
 
 - Local development: set `APP_ENV=development`, `DEV_RETURN_OTP=true`, and `GEMINI_API_KEY` in `backend/.env`.
-- Set `GEMINI_MODEL=gemini-2.5-flash` or another model explicitly enabled for your Gemini API key.
+- Set `GEMINI_MODEL=gemini-3.8-flash` or another model explicitly enabled for your Gemini API key.
 - Forgot-password OTP is returned in the API response only in development when `DEV_RETURN_OTP=true`. Do not enable this in production.
 - Production registration and password-recovery OTP require `AWS_SNS_ENABLED=true`, a valid `AWS_REGION`, and AWS credentials supplied through an IAM role or secure environment configuration. Never commit credentials.
 - Use HTTPS and a production-grade database in deployment. Do not expose the development OTP in production.
