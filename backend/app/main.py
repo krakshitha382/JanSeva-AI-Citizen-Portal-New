@@ -25,7 +25,10 @@ if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
 elif DATABASE_URL.startswith("postgresql://") and "+psycopg" not in DATABASE_URL:
     DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
-connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+if DATABASE_URL.startswith("sqlite"):
+    connect_args = {"check_same_thread": False}
+else:
+    connect_args = {"sslmode": "require"}
 engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 Base = declarative_base()
@@ -167,6 +170,8 @@ class RegisterIn(BaseModel):
 class OTPIn(BaseModel):
     phone: str
     otp: str
+class ResendOTPIn(BaseModel):
+    phone: str
 
 class LoginIn(BaseModel):
     phone: str
@@ -349,13 +354,88 @@ def register(data: RegisterIn, db: Session = Depends(db_dep)):
 
 @app.post("/api/auth/verify-otp")
 def verify_otp(data: OTPIn, db: Session = Depends(db_dep)):
-    item = db.query(OTPChallenge).filter(OTPChallenge.phone == data.phone).first()
-    if not item or datetime.utcnow() > item.expires_at or not secrets.compare_digest(item.code_hash, hashlib.sha256(data.otp.encode()).hexdigest()): raise HTTPException(400, "Invalid or expired OTP")
+    phone = data.phone.strip()
+
+    user = db.query(User).filter(User.phone == phone).first()
+    if not user:
+        raise HTTPException(404, "Account not found")
+
+    item = db.query(OTPChallenge).filter(
+        OTPChallenge.phone == phone
+    ).first()
+
+    if (
+        not item
+        or datetime.utcnow() > item.expires_at
+        or not secrets.compare_digest(
+            item.code_hash,
+            hashlib.sha256(data.otp.encode()).hexdigest()
+        )
+    ):
+        raise HTTPException(400, "Invalid or expired OTP")
+
     item.verified = True
-    user = db.query(User).filter(User.phone == data.phone).first()
-    if not user: raise HTTPException(404, "Account not found")
-    user.phone_verified = True; db.commit()
-    return {"message":"Mobile verified","access_token":create_token(user),"token_type":"bearer","user":user_json(user)}
+    user.phone_verified = True
+    db.commit()
+
+    return {
+        "message": "Mobile verified",
+        "access_token": create_token(user),
+        "token_type": "bearer",
+        "user": user_json(user)
+    }
+
+@app.post("/api/auth/resend-otp")
+def resend_otp(data: ResendOTPIn, db: Session = Depends(db_dep)):
+    phone = data.phone.strip()
+
+    user = db.query(User).filter(User.phone == phone).first()
+
+    generic = {
+        "message": "If this account needs verification, a new OTP has been generated."
+    }
+
+    if not user or user.phone_verified:
+        return generic
+
+    code = f"{secrets.randbelow(1000000):06d}"
+    expiry = datetime.utcnow() + timedelta(
+        minutes=int(os.getenv("OTP_EXPIRY_MINUTES", "5"))
+    )
+
+    challenge = db.query(OTPChallenge).filter(
+        OTPChallenge.phone == phone
+    ).first()
+
+    if challenge:
+        challenge.code_hash = hashlib.sha256(code.encode()).hexdigest()
+        challenge.expires_at = expiry
+        challenge.verified = False
+        challenge.created_at = datetime.utcnow()
+    else:
+        db.add(OTPChallenge(
+            phone=phone,
+            code_hash=hashlib.sha256(code.encode()).hexdigest(),
+            expires_at=expiry,
+            verified=False
+        ))
+
+    db.commit()
+
+    if os.getenv("AWS_SNS_ENABLED", "false").lower() == "true":
+        raise HTTPException(
+            503,
+            "SMS resend is not configured for this demo flow."
+        )
+
+    print(f"[JAN SEVA DEV OTP] {phone}: {code}")
+
+    if os.getenv("DEMO_MODE", "false").lower() == "true":
+        generic["dev_otp"] = code
+
+    return generic
+
+
 
 @app.post("/api/auth/login")
 def login(data: LoginIn, db: Session = Depends(db_dep)):
@@ -370,7 +450,7 @@ def forgot_password(data: ForgotPasswordIn, db: Session = Depends(db_dep)):
     # Use a generic response so callers cannot discover whether a mobile number is registered.
     user = db.query(User).filter(User.phone == data.phone.strip()).first()
     generic = {"message":"If this mobile number is registered, a recovery OTP has been sent."}
-    if not user or not user.phone_verified:
+    if not user:
         return generic
  
     code = f"{secrets.randbelow(1000000):06d}"
@@ -392,8 +472,10 @@ def forgot_password(data: ForgotPasswordIn, db: Session = Depends(db_dep)):
             raise HTTPException(502, "Could not send recovery SMS. Check SMS provider configuration.") from exc
     else:
         print(f"[JAN SEVA DEV PASSWORD RESET OTP] {user.phone}: {code}")
-        if APP_ENV == "development" and os.getenv("DEV_RETURN_OTP", "true").lower() == "true":
-            generic["dev_otp"] = code
+
+    if os.getenv("DEMO_MODE", "false").lower() == "true":
+        generic["dev_otp"] = code
+
     return generic
 
 @app.post("/api/auth/reset-password")
