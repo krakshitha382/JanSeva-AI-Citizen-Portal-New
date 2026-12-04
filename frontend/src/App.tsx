@@ -392,30 +392,31 @@ const saveProfile = async () => {
 };
 
 
-  const refresh = async () => {
-    try {
-      const [u, c, s] = await Promise.all([
-        call('/api/auth/me'),
-        call('/api/complaints'),
-        call('/api/dashboard/summary')
-      ]);
+const refresh = async () => {
+  try {
+    const [u, c, s] = await Promise.all([
+      call('/api/auth/me'),
+      call('/api/complaints'),
+      call('/api/dashboard/summary')
+    ]);
 
-      setUser(u);
+    setUser(u);
 
-setProfileForm({
-  name: u.name || '',
-  email: u.email || '',
-  phone: u.phone || '',
-  gender: u.gender || ''
-});
+    setProfileForm({
+      name: u.name || '',
+      email: u.email || '',
+      phone: u.phone || '',
+      gender: u.gender || ''
+    });
 
-setComplaints(c);
-setSummary(s);
-    } catch (e: any) {
-      setError(e.message);
-    }
-  };
+    setComplaints(c);
+    setSummary(s);
 
+  } catch (e: any) {
+    setError(e.message);
+  }
+};
+ 
   useEffect(() => {
     localStorage.setItem('lang', lang);
     if (token) refresh();
@@ -467,11 +468,46 @@ setSummary(s);
         setUser(d.user);
       }
     } catch (e: any) {
-      setError(e.message);
+      if (
+        authMode === 'login' &&
+        e.message.includes('Verify your mobile number')
+      ) {
+        setAuthMode('otp');
+        setAuth(prev => ({ ...prev, otp: '' }));
+        setDevOtp('');
+        setError('Your account needs verification. Click Resend OTP to generate a new demo OTP.');
+      } else {
+        setError(e.message);
+      }
     } finally {
       setBusy(false);
     }
   };
+
+const resendRegistrationOTP = async () => {
+  setBusy(true);
+  setError('');
+
+  try {
+    const d = await call('/api/auth/resend-otp', {
+      method: 'POST',
+      body: JSON.stringify({
+        phone: auth.phone.trim()
+      })
+    });
+
+    setDevOtp(d.dev_otp || '');
+    setAuth(prev => ({ ...prev, otp: '' }));
+
+    if (!d.dev_otp) {
+      setError(d.message || 'Unable to generate a demo OTP.');
+    }
+  } catch (e: any) {
+    setError(e.message || 'Could not resend OTP.');
+  } finally {
+    setBusy(false);
+  }
+};
 
 
   const openServiceCategory = (title: string) => {
@@ -496,16 +532,48 @@ setSummary(s);
   };
 
   const requestPasswordReset = async (e: any) => {
-    e.preventDefault(); setBusy(true); setForgotMessage(''); setError('');
-    try {
-      const d = await call('/api/auth/forgot-password', { method:'POST', body:JSON.stringify({phone:forgotPhone}) });
-      setForgotDevOtp(d.dev_otp || '');
-      setForgotStep('reset');
-      setForgotMessage(d.message || 'If this mobile number is registered, a verification code has been sent.');
-    } catch (err:any) { setForgotMessage(err.message || 'Could not request password recovery.'); }
-    finally { setBusy(false); }
-  };
+  e.preventDefault();
+  setBusy(true);
+  setForgotMessage('');
+  setError('');
 
+  try {
+    const d = await call('/api/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify({ phone: forgotPhone })
+    });
+
+    setForgotDevOtp(d.dev_otp || '');
+    setForgotStep('reset');
+    setForgotMessage(
+      d.message || 'If this mobile number is registered, a verification code has been sent.'
+    );
+  } catch (err: any) {
+    setForgotMessage(err.message || 'Could not request password recovery.');
+  } finally {
+    setBusy(false);
+  }
+};
+
+const resendForgotOTP = async () => {
+  setBusy(true);
+  setForgotMessage('');
+
+  try {
+    const d = await call('/api/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify({ phone: forgotPhone })
+    });
+
+    setForgotDevOtp(d.dev_otp || '');
+    setForgotOtp('');
+    setForgotMessage(d.message || 'A new recovery OTP has been generated.');
+  } catch (err: any) {
+    setForgotMessage(err.message || 'Could not resend OTP.');
+  } finally {
+    setBusy(false);
+  }
+};
   const confirmPasswordReset = async (e: any) => {
     e.preventDefault(); setBusy(true); setForgotMessage('');
     if (forgotPassword.length < 8 || forgotPassword !== forgotConfirm) {
@@ -928,7 +996,34 @@ const askAI = async (e: any) => {
                 <button className="primary" disabled={busy}>{busy ? 'Please wait…' : 'Send recovery OTP'}</button>
               </> : <>
                 <label>Verification OTP<input required maxLength={6} value={forgotOtp} onChange={e=>setForgotOtp(e.target.value)} placeholder="6-digit OTP" /></label>
-                {forgotDevOtp && <div className="dev-otp">Development OTP: <b>{forgotDevOtp}</b></div>}
+                {forgotDevOtp && (
+  <div className="dev-otp">
+    <b>DEMO OTP:</b> {forgotDevOtp}
+   <button
+  type="button"
+  onClick={() => navigator.clipboard.writeText(forgotDevOtp)}
+  style={{
+    padding: '5px 9px',
+    fontSize: '11px',
+    borderRadius: '7px',
+    background: '#f3e8ed',
+    color: '#6b2945',
+    border: '1px solid #e5ccd7',
+    cursor: 'pointer'
+  }}
+>
+  Copy OTP
+</button>
+  </div>
+)}
+<button
+  type="button"
+  className="link-btn"
+  onClick={resendForgotOTP}
+  disabled={busy}
+>
+  {busy ? 'Please wait…' : 'Resend OTP'}
+</button>
                 <label>New password<input required minLength={8} type="password" value={forgotPassword} onChange={e=>setForgotPassword(e.target.value)} /></label>
                 <label>Confirm new password<input required minLength={8} type="password" value={forgotConfirm} onChange={e=>setForgotConfirm(e.target.value)} /></label>
                 <button className="primary" disabled={busy}>{busy ? 'Please wait…' : 'Reset password'}</button>
@@ -950,7 +1045,7 @@ const askAI = async (e: any) => {
                 </label>
 
                 <label>
-                  Email (optional)
+                  Email
                   <input
                     type="email"
                     value={auth.email}
@@ -991,27 +1086,53 @@ const askAI = async (e: any) => {
               </>
             )}
 
-            {authMode === 'otp' && (
-              <>
-                <label>
-                  {t.otp}
-                  <input
-                    required
-                    maxLength={6}
-                    value={auth.otp}
-                    onChange={e => setAuth({ ...auth, otp: e.target.value })}
-                  />
-                </label>
+          
+              
 
-                {devOtp && (
-                  <div className="dev-otp">
-                    Development OTP: <b>{devOtp}</b>
-                  </div>
-                )}
-              </>
-            )}
 
-            <button className="primary" disabled={busy}>
+
+{authMode === 'otp' && (
+  <>
+    <label>
+      {t.otp}
+      <input
+        required
+        maxLength={6}
+        value={auth.otp}
+        onChange={e =>
+          setAuth({ ...auth, otp: e.target.value })
+        }
+      />
+    </label>
+
+    {devOtp && (
+      <div className="dev-otp">
+        <div>
+          <b>DEMO OTP:</b> {devOtp}
+        </div>
+        <button
+          type="button"
+          onClick={() => navigator.clipboard.writeText(devOtp)}
+        >
+          Copy OTP
+        </button>
+      </div>
+    )}
+
+    <button
+      type="button"
+      className="link-btn"
+      onClick={resendRegistrationOTP}
+      disabled={busy}
+    >
+      {busy ? 'Please wait…' : 'Resend OTP'}
+    </button>
+  </>
+)}
+
+
+
+          <button className="primary" disabled={busy}>
               {busy
                 ? 'Please wait…'
                 : authMode === 'register'
@@ -1398,12 +1519,12 @@ const askAI = async (e: any) => {
         cursor: "pointer"
       }}
       onClick={() =>
-        window.open(
-          `http://127.0.0.1:8000${n.media_url}`,
-          "_blank"
-        )
-      }
-    />
+  window.open(
+    `${API}${n.media_url}`,
+    "_blank"
+  )
+}
+/>
     <p style={{ fontSize: 12, color: "#777", marginTop: 5 }}>
       Complaint evidence · Click to enlarge
     </p>
