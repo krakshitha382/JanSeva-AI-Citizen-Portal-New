@@ -761,7 +761,9 @@ const resendForgotOTP = async () => {
 
     const loadNearbyPhotos = async () => {
       setNearbyMediaUrls({});
-      const withPhotos = nearby.filter(item => item.has_media);
+      // Try the signed-media endpoint for every nearby complaint. Some backend
+      // responses omit has_media even when an evidence photo exists.
+      const withPhotos = nearby;
 
       if (!token || !nearbyCoords.latitude || !nearbyCoords.longitude || withPhotos.length === 0) {
         setNearbyPhotoStatus({});
@@ -1732,7 +1734,64 @@ const askAI = async (e: any) => {
               <button className="outline" type="button" disabled={!nearbyCoords.latitude || nearbyLoading} onClick={()=>loadNearby()}>Refresh</button>
             </div>
             {nearbyCoords.latitude && <p className="muted">Location: {Number(nearbyCoords.latitude).toFixed(5)}, {Number(nearbyCoords.longitude).toFixed(5)}</p>}
-            {nearbyLoading ? <p className="muted">Loading nearby reports…</p> : !nearbyCoords.latitude ? <div className="empty-state">Share your location to find public complaints nearby. Location permission is used only for this search.</div> : nearby.length===0 ? <div className="empty-state">No open complaints found within this radius.</div> : <div className="complaint-list">{nearby.map(n=><article className="nearby-card" key={n.reference}><div className="nearby-card-top"><b>{n.title}</b><span>{n.distance_m} m away</span></div><p>{n.description}</p><small>{n.category} · {n.department} · {n.status}</small><div className="nearby-actions"><span>👥 {n.support_count} supporters</span><button type="button" disabled={n.supported_by_me} className={n.supported_by_me?'support-btn supported':'support-btn'} onClick={()=>supportNearby(n.reference)}>{n.supported_by_me?'Supported ✓':"I'm facing this too"}</button></div></article>)}</div>}
+            {nearbyLoading ? (
+              <p className="muted">Loading nearby reports…</p>
+            ) : !nearbyCoords.latitude ? (
+              <div className="empty-state">Share your location to find public complaints nearby. Location permission is used only for this search.</div>
+            ) : nearby.length === 0 ? (
+              <div className="empty-state">No open complaints found within this radius.</div>
+            ) : (
+              <div className="complaint-list">
+                {nearby.map(n => (
+                  <article className="nearby-card" key={n.reference}>
+                    <div className="nearby-card-top">
+                      <b>{n.title}</b>
+                      <span>{n.distance_m} m away</span>
+                    </div>
+                    <p>{n.description}</p>
+                    {nearbyMediaUrls[n.reference] ? (
+                      <div className="nearby-photo-section" style={{marginTop:12}}>
+                        <img
+                          src={nearbyMediaUrls[n.reference]}
+                          alt={`Evidence for ${n.title}`}
+                          loading="lazy"
+                          onError={() => {
+                            setNearbyMediaUrls(current => {
+                              const next = {...current};
+                              delete next[n.reference];
+                              return next;
+                            });
+                            setNearbyPhotoStatus(current => ({...current, [n.reference]:'unavailable'}));
+                          }}
+                          style={{width:'100%', maxWidth:420, maxHeight:240, objectFit:'cover', borderRadius:12, display:'block'}}
+                        />
+                        <button
+                          type="button"
+                          className="secondary small"
+                          style={{marginTop:8}}
+                          onClick={() => window.open(nearbyMediaUrls[n.reference], '_blank', 'noopener,noreferrer')}
+                        >
+                          <ExternalLink size={15} /> View Photo
+                        </button>
+                      </div>
+                    ) : nearbyPhotoStatus[n.reference] === 'loading' ? (
+                      <p className="muted" style={{marginTop:10}}>Loading complaint photo…</p>
+                    ) : nearbyPhotoStatus[n.reference] === 'unavailable' ? (
+                      <p className="muted" style={{marginTop:10}}>Photo could not be loaded for this complaint.</p>
+                    ) : n.has_media ? (
+                      <p className="muted" style={{marginTop:10}}>Photo is attached, but its link is not available.</p>
+                    ) : null}
+                    <small>{n.category} · {n.department} · {n.status}</small>
+                    <div className="nearby-actions">
+                      <span>👥 {n.support_count} supporters</span>
+                      <button type="button" disabled={n.supported_by_me} className={n.supported_by_me?'support-btn supported':'support-btn'} onClick={()=>supportNearby(n.reference)}>
+                        {n.supported_by_me?'Supported ✓':"I'm facing this too"}
+                      </button>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
             <p className="privacy-note">Nearby results use complaint coordinates saved with the report. Approximate distances are calculated by the server.</p>
           </section>
         )}
