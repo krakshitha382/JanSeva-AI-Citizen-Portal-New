@@ -720,10 +720,10 @@ def nearby_complaints(
                     complaint_id=c.id,
                     user_id=user.id
                 ).first() is not None,
-                "media_url": (
-                    "/uploads/" + Path(c.media_path).name
-                    if c.media_path else None
-                ),
+                    "has_media": bool(
+                        c.media_path and
+                        c.media_path.startswith(f"complaints/{c.reference}/")
+                     ),
                 "created_at": (
                     c.created_at.isoformat()
                     if c.created_at else None
@@ -852,6 +852,113 @@ async def complaint_media_url(reference: str, user: User = Depends(current_user)
     except httpx.HTTPError as exc:
         print("Supabase signed URL connection failed:", type(exc).__name__)
         raise HTTPException(502, "Photo viewing is temporarily unavailable.")
+
+@app.get("/api/complaints/{reference}/nearby-media-url")
+async def nearby_complaint_media_url(
+    reference: str,
+    latitude: float,
+    longitude: float,
+    radius_m: int = 1000,
+    category: str = "All",
+    user: User = Depends(current_user),
+    db: Session = Depends(db_dep)
+):
+    # Validate location and radius
+    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+        raise HTTPException(400, "Invalid coordinates")
+
+    if radius_m not in [100, 500, 1000, 5000]:
+        raise HTTPException(400, "Invalid radius")
+
+    # Only complaints visible in Nearby Complaints are eligible
+    open_statuses = ["Submitted", "Under Review", "Assigned", "In Progress"]
+
+    c = db.query(Complaint).filter(
+        Complaint.reference == reference,
+        Complaint.status.in_(open_statuses),
+        Complaint.latitude.isnot(None),
+        Complaint.longitude.isnot(None)
+    ).first()
+
+    if not c:
+        raise HTTPException(404, "Nearby complaint not found")
+
+    if category.strip().lower() not in ["all", ""]:
+        if (c.category or "").strip().lower() != category.strip().lower():
+            raise HTTPException(404, "Nearby complaint not found")
+
+    # Verify that the complaint is still within the requested radius
+    distance = haversine_m(
+        latitude, longitude, c.latitude, c.longitude
+    )
+
+    if distance > radius_m:
+        raise HTTPException(403, "Complaint is outside the nearby radius")
+
+    if not c.media_path or not c.media_path.startswith(
+        f"complaints/{reference}/"
+    ):
+        raise HTTPException(404, "No complaint photo is available")
+
+    # Generate a short-lived signed URL from private Supabase storage
+    from urllib.parse import quote
+
+    object_path = "/".join(
+        quote(part, safe="") for part in c.media_path.split("/")
+    )
+
+    sign_url = (
+        f"{SUPABASE_URL}/storage/v1/object/sign/"
+        f"{SUPABASE_BUCKET}/{object_path}"
+    )
+
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.post(
+                sign_url,
+                headers=supabase_storage_headers(),
+                json={"expiresIn": 300},
+            )
+
+        if response.status_code not in (200, 201):
+            print(
+                "Supabase nearby signed URL failed:",
+                supabase_storage_error(response)
+            )
+            raise HTTPException(
+                502, "Could not generate a photo viewing link."
+            )
+
+        signed_path = (
+            response.json().get("signedURL")
+            or response.json().get("signedUrl")
+        )
+
+        if not signed_path:
+            raise HTTPException(
+                502, "Storage service did not return a viewing link."
+            )
+
+        if signed_path.startswith(("http://", "https://")):
+            view_url = signed_path
+        else:
+            view_url = (
+                f"{SUPABASE_URL}/storage/v1"
+                f"{signed_path if signed_path.startswith('/') else '/' + signed_path}"
+            )
+
+        return {"url": view_url, "expires_in": 300}
+
+    except HTTPException:
+        raise
+    except httpx.HTTPError as exc:
+        print(
+            "Supabase nearby photo connection failed:",
+            type(exc).__name__
+        )
+        raise HTTPException(
+            502, "Photo viewing is temporarily unavailable."
+        )
 
 @app.get("/api/complaints")
 def list_complaints(user: User = Depends(current_user), db: Session = Depends(db_dep)):
