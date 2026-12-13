@@ -40,6 +40,30 @@ JWT_ALG = "HS256"
 OTP_STORE = {}
 UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", "uploads")); UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
+# Supabase Storage configuration. Keep the secret key only in Render environment variables.
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
+SUPABASE_SECRET_KEY = os.getenv("SUPABASE_SECRET_KEY", "")
+SUPABASE_BUCKET = os.getenv("SUPABASE_BUCKET", "complaint-evidence")
+
+def supabase_storage_headers():
+    if not SUPABASE_URL or not SUPABASE_SECRET_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Complaint photo storage is not configured on the server."
+        )
+    return {
+        "apikey": SUPABASE_SECRET_KEY,
+        "Authorization": f"Bearer {SUPABASE_SECRET_KEY}",
+    }
+
+def supabase_storage_error(response):
+    # Do not include credentials or request headers in logs/responses.
+    try:
+        detail = response.json().get("message") or response.json().get("error")
+    except Exception:
+        detail = None
+    return str(detail or f"Storage service returned HTTP {response.status_code}")
+
 class User(Base):
     __tablename__ = "users"
     id = Column(Integer, primary_key=True)
@@ -251,7 +275,7 @@ def current_user(creds: HTTPAuthorizationCredentials = Depends(bearer), db: Sess
     return user
 
 def user_json(u): return {"id":u.id,"name":u.name,"phone":u.phone,"email":u.email,"gender":u.gender,"language":u.preferred_language,"pin_enabled":bool(u.pin_hash),"phone_verified":bool(u.phone_verified)}
-def complaint_json(c): return {"id":c.id,"reference":c.reference,"title":c.title,"description":c.description,"department":c.department,"category":c.category,"status":c.status,"latitude":c.latitude,"longitude":c.longitude,"address":c.address,"media_url":("/uploads/"+Path(c.media_path).name) if c.media_path else None,"created_at":c.created_at.isoformat() if c.created_at else None}
+def complaint_json(c): return {"id":c.id,"reference":c.reference,"title":c.title,"description":c.description,"department":c.department,"category":c.category,"status":c.status,"latitude":c.latitude,"longitude":c.longitude,"address":c.address,"has_media":bool(c.media_path and c.media_path.startswith("complaints/")),"created_at":c.created_at.isoformat() if c.created_at else None}
 def haversine_m(lat1, lon1, lat2, lon2):
     from math import radians, sin, cos, asin, sqrt
     r=6371000
@@ -735,13 +759,99 @@ def create_complaint(data: ComplaintIn, user: User = Depends(current_user), db: 
 
 @app.post("/api/complaints/{reference}/media")
 async def upload_media(reference: str, file: UploadFile = File(...), user: User = Depends(current_user), db: Session = Depends(db_dep)):
-    c=db.query(Complaint).filter(Complaint.reference==reference, Complaint.user_id==user.id).first()
-    if not c: raise HTTPException(404,"Complaint not found")
-    if file.content_type not in ["image/jpeg","image/png","image/webp"]: raise HTTPException(400,"Only JPG, PNG or WEBP images are allowed")
-    content=await file.read()
-    if len(content)>5*1024*1024: raise HTTPException(400,"Image must be 5 MB or smaller")
-    name=f"{uuid.uuid4().hex}{Path(file.filename or 'evidence').suffix.lower()}"; path=UPLOAD_DIR/name; path.write_bytes(content)
-    c.media_path=str(path); db.commit(); return {"message":"Evidence uploaded","filename":name}
+    c = db.query(Complaint).filter(
+        Complaint.reference == reference,
+        Complaint.user_id == user.id
+    ).first()
+    if not c:
+        raise HTTPException(404, "Complaint not found")
+
+    allowed_types = {
+        "image/jpeg": ".jpg",
+        "image/png": ".png",
+        "image/webp": ".webp",
+    }
+    if file.content_type not in allowed_types:
+        raise HTTPException(400, "Only JPG, PNG or WEBP images are allowed")
+
+    content = await file.read(5 * 1024 * 1024 + 1)
+    if not content:
+        raise HTTPException(400, "The selected image is empty")
+    if len(content) > 5 * 1024 * 1024:
+        raise HTTPException(400, "Image must be 5 MB or smaller")
+
+    # Generate the storage path on the server; never trust a client-supplied path.
+    name = f"{uuid.uuid4().hex}{allowed_types[file.content_type]}"
+    storage_path = f"complaints/{reference}/{name}"
+    encoded_path = "/".join(httpx.URL("https://placeholder/" + part).raw_path.decode().split("/")[2:] for part in [])
+    # Quote each path segment so references and filenames are URL-safe.
+    from urllib.parse import quote
+    object_path = "/".join(quote(part, safe="") for part in storage_path.split("/"))
+    upload_url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}/{object_path}"
+
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                upload_url,
+                headers={
+                    **supabase_storage_headers(),
+                    "Content-Type": file.content_type,
+                    "x-upsert": "true",
+                },
+                content=content,
+            )
+        if response.status_code not in (200, 201):
+            print("Supabase Storage upload failed:", supabase_storage_error(response))
+            raise HTTPException(502, "Could not save the complaint photo. Please try again.")
+    except HTTPException:
+        raise
+    except httpx.HTTPError as exc:
+        print("Supabase Storage connection failed:", type(exc).__name__)
+        raise HTTPException(502, "Photo storage is temporarily unavailable.")
+
+    c.media_path = storage_path
+    db.commit()
+    return {"message": "Evidence uploaded", "has_media": True}
+
+
+@app.get("/api/complaints/{reference}/media-url")
+async def complaint_media_url(reference: str, user: User = Depends(current_user), db: Session = Depends(db_dep)):
+    c = db.query(Complaint).filter(
+        Complaint.reference == reference,
+        Complaint.user_id == user.id
+    ).first()
+    if not c:
+        raise HTTPException(404, "Complaint not found")
+    if not c.media_path or not c.media_path.startswith(f"complaints/{reference}/"):
+        raise HTTPException(404, "No complaint photo is available")
+
+    from urllib.parse import quote
+    object_path = "/".join(quote(part, safe="") for part in c.media_path.split("/"))
+    sign_url = f"{SUPABASE_URL}/storage/v1/object/sign/{SUPABASE_BUCKET}/{object_path}"
+
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.post(
+                sign_url,
+                headers=supabase_storage_headers(),
+                json={"expiresIn": 300},
+            )
+        if response.status_code not in (200, 201):
+            print("Supabase signed URL failed:", supabase_storage_error(response))
+            raise HTTPException(502, "Could not generate a photo viewing link.")
+        signed_path = response.json().get("signedURL") or response.json().get("signedUrl")
+        if not signed_path:
+            raise HTTPException(502, "Storage service did not return a viewing link.")
+        if signed_path.startswith("http://") or signed_path.startswith("https://"):
+            view_url = signed_path
+        else:
+            view_url = f"{SUPABASE_URL}/storage/v1{signed_path if signed_path.startswith('/') else '/' + signed_path}"
+        return {"url": view_url, "expires_in": 300}
+    except HTTPException:
+        raise
+    except httpx.HTTPError as exc:
+        print("Supabase signed URL connection failed:", type(exc).__name__)
+        raise HTTPException(502, "Photo viewing is temporarily unavailable.")
 
 @app.get("/api/complaints")
 def list_complaints(user: User = Depends(current_user), db: Session = Depends(db_dep)):
