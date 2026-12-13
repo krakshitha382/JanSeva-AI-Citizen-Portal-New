@@ -1590,56 +1590,23 @@ const askAI = async (e: any) => {
                           <b>{n.title}</b>
                           <span>{n.distance_m} m away</span>
                         </div>
-                        {n.has_media ? (
-                          <div className="nearby-photo-section" style={{marginTop: 12}}>
-                            {nearbyMediaUrls[n.reference] ? (
-                              <>
-                                <img
-                                  src={nearbyMediaUrls[n.reference]}
-                                  alt={`Evidence for ${n.title}`}
-                                  loading="lazy"
-                                  onError={() => {
-                                    setNearbyMediaUrls(current => {
-                                      const next = { ...current };
-                                      delete next[n.reference];
-                                      return next;
-                                    });
-                                    setNearbyPhotoStatus(current => ({...current, [n.reference]: 'unavailable'}));
-                                  }}
-                                  style={{width:'100%', maxHeight:220, objectFit:'cover', borderRadius:12, display:'block'}}
-                                />
-                                <button
-                                  type="button"
-                                  className="secondary small"
-                                  style={{marginTop:8}}
-                                  onClick={() => window.open(nearbyMediaUrls[n.reference], '_blank', 'noopener,noreferrer')}
-                                >
-                                  <ExternalLink size={15} /> View Photo
-                                </button>
-                              </>
-                            ) : nearbyPhotoStatus[n.reference] === 'loading' ? (
-                              <p className="muted">Loading complaint photo…</p>
-                            ) : (
-                              <p className="muted">Photo is attached, but it could not be loaded right now.</p>
-                            )}
-                          </div>
-                        ) : (
-                          <p className="muted" style={{marginTop:10}}>No photo attached to this complaint.</p>
-                        )}
                         <small>{n.department} · {n.status}</small>
 
-                        <div className="nearby-actions">
+                        <div className="nearby-actions" style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:10,flexWrap:'wrap',marginTop:12}}>
                           <span>👥 {n.support_count} citizens support this</span>
-
-                          <button
-                            type="button"
-                            className={n.supported_by_me ? 'support-btn supported' : 'support-btn'}
-                            disabled={n.supported_by_me}
-                            onClick={() => supportNearby(n.reference)}
-                          >
-                            {n.supported_by_me ? 'Supported ✓' : "I'm facing this too"}
-                          </button>
+                          <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
+                            {nearbyMediaUrls[n.reference] && (
+                              <button type="button" className="secondary small" onClick={() => window.open(nearbyMediaUrls[n.reference], '_blank', 'noopener,noreferrer')}>
+                                <ExternalLink size={15} /> View Photo
+                              </button>
+                            )}
+                            <button type="button" className={n.supported_by_me ? 'support-btn supported' : 'support-btn'} disabled={n.supported_by_me} onClick={() => supportNearby(n.reference)}>
+                              {n.supported_by_me ? 'Supported ✓' : "I'm facing this too"}
+                            </button>
+                          </div>
                         </div>
+                        {nearbyPhotoStatus[n.reference] === 'loading' && <small className="muted">Checking photo…</small>}
+                        {nearbyPhotoStatus[n.reference] === 'unavailable' && n.has_media && <small className="muted">Photo is temporarily unavailable.</small>}
                       </div>
                     ))
                   )}
@@ -1749,45 +1716,22 @@ const askAI = async (e: any) => {
                       <span>{n.distance_m} m away</span>
                     </div>
                     <p>{n.description}</p>
-                    {nearbyMediaUrls[n.reference] ? (
-                      <div className="nearby-photo-section" style={{marginTop:12}}>
-                        <img
-                          src={nearbyMediaUrls[n.reference]}
-                          alt={`Evidence for ${n.title}`}
-                          loading="lazy"
-                          onError={() => {
-                            setNearbyMediaUrls(current => {
-                              const next = {...current};
-                              delete next[n.reference];
-                              return next;
-                            });
-                            setNearbyPhotoStatus(current => ({...current, [n.reference]:'unavailable'}));
-                          }}
-                          style={{width:'100%', maxWidth:420, maxHeight:240, objectFit:'cover', borderRadius:12, display:'block'}}
-                        />
-                        <button
-                          type="button"
-                          className="secondary small"
-                          style={{marginTop:8}}
-                          onClick={() => window.open(nearbyMediaUrls[n.reference], '_blank', 'noopener,noreferrer')}
-                        >
-                          <ExternalLink size={15} /> View Photo
+                    <div className="nearby-actions" style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:10,flexWrap:'wrap',marginTop:12}}>
+                      <span>👥 {n.support_count} supporters</span>
+                      <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
+                        {nearbyMediaUrls[n.reference] && (
+                          <button type="button" className="secondary small" onClick={() => window.open(nearbyMediaUrls[n.reference], '_blank', 'noopener,noreferrer')}>
+                            <ExternalLink size={15} /> View Photo
+                          </button>
+                        )}
+                        <button type="button" disabled={n.supported_by_me} className={n.supported_by_me?'support-btn supported':'support-btn'} onClick={()=>supportNearby(n.reference)}>
+                          {n.supported_by_me?'Supported ✓':"I'm facing this too"}
                         </button>
                       </div>
-                    ) : nearbyPhotoStatus[n.reference] === 'loading' ? (
-                      <p className="muted" style={{marginTop:10}}>Loading complaint photo…</p>
-                    ) : nearbyPhotoStatus[n.reference] === 'unavailable' ? (
-                      <p className="muted" style={{marginTop:10}}>Photo could not be loaded for this complaint.</p>
-                    ) : n.has_media ? (
-                      <p className="muted" style={{marginTop:10}}>Photo is attached, but its link is not available.</p>
-                    ) : null}
-                    <small>{n.category} · {n.department} · {n.status}</small>
-                    <div className="nearby-actions">
-                      <span>👥 {n.support_count} supporters</span>
-                      <button type="button" disabled={n.supported_by_me} className={n.supported_by_me?'support-btn supported':'support-btn'} onClick={()=>supportNearby(n.reference)}>
-                        {n.supported_by_me?'Supported ✓':"I'm facing this too"}
-                      </button>
                     </div>
+                    {nearbyPhotoStatus[n.reference] === 'loading' && <small className="muted">Checking photo…</small>}
+                    {nearbyPhotoStatus[n.reference] === 'unavailable' && n.has_media && <small className="muted">Photo is temporarily unavailable.</small>}
+                    <small>{n.category} · {n.department} · {n.status}</small>
                   </article>
                 ))}
               </div>
@@ -2317,31 +2261,15 @@ function ComplaintList({ items, empty, onAudit, onDelete, token }: any) {
           <p>{c.department}</p>
           <small>{new Date(c.created_at).toLocaleString()}</small>
 
-          {c.has_media && mediaUrls[c.reference] && (
-            <div style={{ marginTop: 14 }}>
-              <img
-                src={mediaUrls[c.reference]}
-                alt="Complaint evidence"
-                style={{
-                  width: "100%",
-                  maxWidth: 320,
-                  height: 190,
-                  objectFit: "cover",
-                  borderRadius: 12,
-                  border: "1px solid #eadbd7",
-                  cursor: "pointer"
-                }}
-                onClick={() =>
-                  window.open(
-                    mediaUrls[c.reference],
-                    "_blank",
-                    "noopener,noreferrer"
-                  )
-                }
-              />
-              <p style={{ fontSize: 13, color: "#777", marginTop: 5 }}>
-                Complaint photo · Click to view full size
-              </p>
+          {mediaUrls[c.reference] && (
+            <div style={{ marginTop: 12 }}>
+              <button
+                type="button"
+                className="secondary small"
+                onClick={() => window.open(mediaUrls[c.reference], '_blank', 'noopener,noreferrer')}
+              >
+                <ExternalLink size={15} /> View Photo
+              </button>
             </div>
           )}
 
