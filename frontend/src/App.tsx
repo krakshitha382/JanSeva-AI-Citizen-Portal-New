@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { officialServices } from './services';
+import { getLocalizedServices } from './services';
 
 import {
   House, ClipboardList, Compass, Bell, UserRound,
@@ -262,6 +262,7 @@ export default function App() {
   );
 
   const t = words[lang];
+  const localizedServices = getLocalizedServices(lang);
 
   const [token, setToken] = useState(localStorage.getItem('token') || '');
   const [user, setUser] = useState<any>(null);
@@ -323,9 +324,33 @@ const [profileLoading, setProfileLoading] = useState(false);
 
   const [nearby, setNearby] = useState<Nearby[]>([]);
   const [nearbyMediaUrls, setNearbyMediaUrls] = useState<Record<string, string>>({});
+  const [evidenceFile, setEvidenceFile] = useState<File | null>(null);
+  const [evidencePreview, setEvidencePreview] = useState('');
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const [nearbyLoading, setNearbyLoading] = useState(false);
   const [nearbyCoords, setNearbyCoords] = useState({ latitude: '', longitude: '' });
   const [nearbyRadius, setNearbyRadius] = useState('1000');
+
+  useEffect(() => {
+    if (!evidenceFile) {
+      setEvidencePreview('');
+      return;
+    }
+    const previewUrl = URL.createObjectURL(evidenceFile);
+    setEvidencePreview(previewUrl);
+    return () => URL.revokeObjectURL(previewUrl);
+  }, [evidenceFile]);
+
+  const chooseEvidence = (file?: File) => {
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setError('Please select an image file.');
+      return;
+    }
+    setError('');
+    setEvidenceFile(file);
+  };
   const [auditReference, setAuditReference] = useState('');
   const [auditEvents, setAuditEvents] = useState<any[]>([]);
   const [notifications, setNotifications] = useState<any[]>([]);
@@ -794,7 +819,7 @@ const resendForgotOTP = async () => {
         })
       });
 
-      const evidence = (window as any).__evidence;
+      const evidence = evidenceFile;
 
       if (evidence) {
         const fd = new FormData();
@@ -805,7 +830,7 @@ const resendForgotOTP = async () => {
           body: fd
         });
 
-        delete (window as any).__evidence;
+        setEvidenceFile(null);
       }
 
       setComplaints([
@@ -1559,20 +1584,28 @@ const askAI = async (e: any) => {
                           <span>{n.distance_m} m away</span>
                         </div>
                         {n.has_media && nearbyMediaUrls[n.reference] && (
-  <img
-    src={nearbyMediaUrls[n.reference]}
-    alt="Complaint evidence"
-    loading="lazy"
-    style={{
-      width: '100%',
-      maxHeight: 220,
-      objectFit: 'cover',
-      borderRadius: 12,
-      marginTop: 10,
-      marginBottom: 10
-    }}
-  />
-)}
+                          <div className="nearby-photo-section">
+                            <img
+                              src={nearbyMediaUrls[n.reference]}
+                              alt="Complaint evidence"
+                              loading="lazy"
+                              style={{
+                                width: '100%',
+                                maxHeight: 220,
+                                objectFit: 'cover',
+                                borderRadius: 12,
+                                marginTop: 10
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="secondary small"
+                              onClick={() => window.open(nearbyMediaUrls[n.reference], '_blank', 'noopener,noreferrer')}
+                            >
+                              <ExternalLink size={15} /> View Photo
+                            </button>
+                          </div>
+                        )}
                         <small>{n.department} · {n.status}</small>
 
                         <div className="nearby-actions">
@@ -1598,17 +1631,47 @@ const askAI = async (e: any) => {
                 </div>
               )}
 
-              <label>
-                Photo evidence (optional)
+              <div className="evidence-picker">
+                <label>Photo evidence (optional)</label>
                 <input
+                  ref={cameraInputRef}
                   type="file"
-                  accept="image/png,image/jpeg,image/webp"
+                  accept="image/*"
+                  capture="environment"
+                  hidden
                   onChange={e => {
-                    const f = e.target.files?.[0];
-                    if (f) (window as any).__evidence = f;
+                    chooseEvidence(e.target.files?.[0]);
+                    e.currentTarget.value = '';
                   }}
                 />
-              </label>
+                <input
+                  ref={galleryInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  hidden
+                  onChange={e => {
+                    chooseEvidence(e.target.files?.[0]);
+                    e.currentTarget.value = '';
+                  }}
+                />
+                <div className="evidence-actions">
+                  <button type="button" className="secondary small" onClick={() => cameraInputRef.current?.click()}>
+                    <LocateFixed size={15} /> Take Photo
+                  </button>
+                  <button type="button" className="secondary small" onClick={() => galleryInputRef.current?.click()}>
+                    <ExternalLink size={15} /> Choose from Gallery
+                  </button>
+                </div>
+                {evidenceFile && (
+                  <div className="evidence-preview">
+                    {evidencePreview && (
+                      <img src={evidencePreview} alt="Selected complaint evidence preview" style={{ width: '100%', maxWidth: 280, maxHeight: 200, objectFit: 'cover', borderRadius: 12 }} />
+                    )}
+                    <p>{evidenceFile.name}</p>
+                    <button type="button" className="secondary small" onClick={() => setEvidenceFile(null)}>Remove photo</button>
+                  </div>
+                )}
+              </div>
 
               <button className="primary" disabled={busy}>
                 {busy ? 'Submitting…' : t.submit}
@@ -1765,11 +1828,11 @@ const askAI = async (e: any) => {
             <div className="section-head"><div><button className="text-btn" onClick={()=>setPage('home')}>← Back to Home</button><h2>{servicePageTitle}</h2><p>Services and official destinations for this category</p></div></div>
             <div className="service-search-wrap"><Search size={18}/><input aria-label="Search services" value={serviceSearch} onChange={e=>setServiceSearch(e.target.value)} placeholder="Search within this category…" /></div>
             <div className="official-service-grid">
-              {officialServices.filter(service=>(serviceCategory==='All'||service.category===serviceCategory) && (service.title+' '+service.description+' '+service.category).toLowerCase().includes(serviceSearch.toLowerCase())).map(service=>(
+              {localizedServices.filter(service=>(serviceCategory==='All'||service.category===serviceCategory) && (service.title+' '+service.description+' '+service.category).toLowerCase().includes(serviceSearch.toLowerCase())).map(service=>(
                 <article className="official-service-card" key={service.id}><div className="official-service-card-top"><span className="official-service-icon">{service.icon}</span><span className="official-service-tag">External government portal</span></div><h3>{service.title}</h3><p>{service.description}</p><small>{service.category}</small><a className="service-link-btn" href={service.url} target="_blank" rel="noopener noreferrer">Open official portal <ExternalLink size={15}/></a></article>
               ))}
             </div>
-            {officialServices.filter(service=>(serviceCategory==='All'||service.category===serviceCategory) && (service.title+' '+service.description+' '+service.category).toLowerCase().includes(serviceSearch.toLowerCase())).length===0 && <div className="empty-state">There are no verified external portal links in this category yet. JanSeva can show guidance here, but live applications require authorized integrations.</div>}
+            {localizedServices.filter(service=>(serviceCategory==='All'||service.category===serviceCategory) && (service.title+' '+service.description+' '+service.category).toLowerCase().includes(serviceSearch.toLowerCase())).length===0 && <div className="empty-state">There are no verified external portal links in this category yet. JanSeva can show guidance here, but live applications require authorized integrations.</div>}
             <div className="service-demo-note"><ShieldCheck size={17}/> External portals are operated by their respective departments. JanSeva does not collect their passwords, OTPs or payments.</div>
           </section>
         )}
