@@ -322,6 +322,7 @@ const [profileLoading, setProfileLoading] = useState(false);
   });
 
   const [nearby, setNearby] = useState<Nearby[]>([]);
+  const [nearbyMediaUrls, setNearbyMediaUrls] = useState<Record<string, string>>({});
   const [nearbyLoading, setNearbyLoading] = useState(false);
   const [nearbyCoords, setNearbyCoords] = useState({ latitude: '', longitude: '' });
   const [nearbyRadius, setNearbyRadius] = useState('1000');
@@ -725,6 +726,58 @@ const resendForgotOTP = async () => {
     setNearby([]);
     if (form.latitude && form.longitude) loadNearby({ latitude: form.latitude, longitude: form.longitude }, nearbyRadius, form.category);
   }, [form.latitude, form.longitude, form.category, token]);
+  useEffect(() => {
+  let cancelled = false;
+
+  const loadNearbyPhotos = async () => {
+    setNearbyMediaUrls({});
+
+    if (!token || !form.latitude || !form.longitude) return;
+
+    const photos = await Promise.all(
+      nearby
+        .filter(item => item.has_media)
+        .map(async item => {
+          try {
+            const params = new URLSearchParams({
+              latitude: form.latitude,
+longitude: form.longitude,
+radius_m: nearbyRadius,
+category: form.category
+            });
+
+            const data = await call(
+              `/api/complaints/${item.reference}/nearby-media-url?${params.toString()}`
+            );
+
+            return [item.reference, data.url] as const;
+          } catch (error) {
+            console.error(
+              `Unable to load photo for ${item.reference}:`,
+              error
+            );
+            return null;
+          }
+        })
+    );
+
+    if (!cancelled) {
+      const urls: Record<string, string> = {};
+
+      photos.forEach(photo => {
+        if (photo) urls[photo[0]] = photo[1];
+      });
+
+      setNearbyMediaUrls(urls);
+    }
+  };
+
+  loadNearbyPhotos();
+
+  return () => {
+    cancelled = true;
+  };
+}, [nearby, form.latitude, form.longitude, form.category, token]);
 
   const submitComplaint = async (e: any) => {
     e.preventDefault();
@@ -755,7 +808,10 @@ const resendForgotOTP = async () => {
         delete (window as any).__evidence;
       }
 
-      setComplaints([c, ...complaints]);
+      setComplaints([
+  { ...c, has_media: Boolean(evidence) },
+  ...complaints
+]);
 
       setSummary(s => ({
         ...s,
@@ -1486,7 +1542,7 @@ const askAI = async (e: any) => {
                       <b>I'm facing this too</b>
                       <small>Open complaints of the same category nearby</small>
                     </div>
-                    <span className="nearby-radius">100 m</span>
+                    <span className="nearby-radius">{nearbyRadius} m</span>
                   </div>
 
                   {nearbyLoading ? (
@@ -1502,7 +1558,21 @@ const askAI = async (e: any) => {
                           <b>{n.title}</b>
                           <span>{n.distance_m} m away</span>
                         </div>
-
+                        {n.has_media && nearbyMediaUrls[n.reference] && (
+  <img
+    src={nearbyMediaUrls[n.reference]}
+    alt="Complaint evidence"
+    loading="lazy"
+    style={{
+      width: '100%',
+      maxHeight: 220,
+      objectFit: 'cover',
+      borderRadius: 12,
+      marginTop: 10,
+      marginBottom: 10
+    }}
+  />
+)}
                         <small>{n.department} · {n.status}</small>
 
                         <div className="nearby-actions">
