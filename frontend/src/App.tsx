@@ -324,6 +324,7 @@ const [profileLoading, setProfileLoading] = useState(false);
 
   const [nearby, setNearby] = useState<Nearby[]>([]);
   const [nearbyMediaUrls, setNearbyMediaUrls] = useState<Record<string, string>>({});
+  const [nearbyPhotoStatus, setNearbyPhotoStatus] = useState<Record<string, 'loading' | 'unavailable'>>({});
   const [evidenceFile, setEvidenceFile] = useState<File | null>(null);
   const [evidencePreview, setEvidencePreview] = useState('');
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -671,6 +672,10 @@ const resendForgotOTP = async () => {
 
   const loadNearby = async (coords = nearbyCoords, radius = nearbyRadius, category = 'All') => {
     if (!token || !coords.latitude || !coords.longitude) return;
+    // Keep the exact coordinates used for the nearby search so photo URLs use the same location.
+    setNearbyCoords(coords);
+    setNearbyMediaUrls({});
+    setNearbyPhotoStatus({});
     setNearbyLoading(true);
     try {
       const q = new URLSearchParams({ latitude: coords.latitude, longitude: coords.longitude, radius_m: radius, category });
@@ -752,57 +757,57 @@ const resendForgotOTP = async () => {
     if (form.latitude && form.longitude) loadNearby({ latitude: form.latitude, longitude: form.longitude }, nearbyRadius, form.category);
   }, [form.latitude, form.longitude, form.category, token]);
   useEffect(() => {
-  let cancelled = false;
+    let cancelled = false;
 
-  const loadNearbyPhotos = async () => {
-    setNearbyMediaUrls({});
+    const loadNearbyPhotos = async () => {
+      setNearbyMediaUrls({});
+      const withPhotos = nearby.filter(item => item.has_media);
 
-    if (!token || !nearbyCoords.latitude || !nearbyCoords.longitude) return;
+      if (!token || !nearbyCoords.latitude || !nearbyCoords.longitude || withPhotos.length === 0) {
+        setNearbyPhotoStatus({});
+        return;
+      }
 
-    const photos = await Promise.all(
-      nearby
-        .filter(item => item.has_media)
-        .map(async item => {
+      const initialStatus: Record<string, 'loading' | 'unavailable'> = {};
+      withPhotos.forEach(item => { initialStatus[item.reference] = 'loading'; });
+      setNearbyPhotoStatus(initialStatus);
+
+      const photos = await Promise.all(
+        withPhotos.map(async item => {
           try {
-          const params = new URLSearchParams({
-  latitude: nearbyCoords.latitude,
-  longitude: nearbyCoords.longitude,
-  radius_m: nearbyRadius,
-  category: 'All'
-});
-
+            const params = new URLSearchParams({
+              latitude: nearbyCoords.latitude,
+              longitude: nearbyCoords.longitude,
+              radius_m: nearbyRadius,
+              category: 'All'
+            });
             const data = await call(
               `/api/complaints/${item.reference}/nearby-media-url?${params.toString()}`
             );
-
-            return [item.reference, data.url] as const;
+            if (!data?.url) throw new Error('Photo URL was not returned');
+            return { reference: item.reference, url: data.url };
           } catch (error) {
-            console.error(
-              `Unable to load photo for ${item.reference}:`,
-              error
-            );
-            return null;
+            console.error(`Unable to load photo for ${item.reference}:`, error);
+            return { reference: item.reference, url: '' };
           }
         })
-    );
+      );
 
-    if (!cancelled) {
-      const urls: Record<string, string> = {};
+      if (!cancelled) {
+        const urls: Record<string, string> = {};
+        const statuses: Record<string, 'loading' | 'unavailable'> = {};
+        photos.forEach(photo => {
+          if (photo.url) urls[photo.reference] = photo.url;
+          else statuses[photo.reference] = 'unavailable';
+        });
+        setNearbyMediaUrls(urls);
+        setNearbyPhotoStatus(statuses);
+      }
+    };
 
-      photos.forEach(photo => {
-        if (photo) urls[photo[0]] = photo[1];
-      });
-
-      setNearbyMediaUrls(urls);
-    }
-  };
-
-  loadNearbyPhotos();
-
-  return () => {
-    cancelled = true;
-  };
-}, [nearby, nearbyCoords.latitude, nearbyCoords.longitude, nearbyRadius, token]);
+    loadNearbyPhotos();
+    return () => { cancelled = true; };
+  }, [nearby, nearbyCoords.latitude, nearbyCoords.longitude, nearbyRadius, token]);
 
   const submitComplaint = async (e: any) => {
     e.preventDefault();
@@ -1583,28 +1588,41 @@ const askAI = async (e: any) => {
                           <b>{n.title}</b>
                           <span>{n.distance_m} m away</span>
                         </div>
-                        {n.has_media && nearbyMediaUrls[n.reference] && (
-                          <div className="nearby-photo-section">
-                            <img
-                              src={nearbyMediaUrls[n.reference]}
-                              alt="Complaint evidence"
-                              loading="lazy"
-                              style={{
-                                width: '100%',
-                                maxHeight: 220,
-                                objectFit: 'cover',
-                                borderRadius: 12,
-                                marginTop: 10
-                              }}
-                            />
-                            <button
-                              type="button"
-                              className="secondary small"
-                              onClick={() => window.open(nearbyMediaUrls[n.reference], '_blank', 'noopener,noreferrer')}
-                            >
-                              <ExternalLink size={15} /> View Photo
-                            </button>
+                        {n.has_media ? (
+                          <div className="nearby-photo-section" style={{marginTop: 12}}>
+                            {nearbyMediaUrls[n.reference] ? (
+                              <>
+                                <img
+                                  src={nearbyMediaUrls[n.reference]}
+                                  alt={`Evidence for ${n.title}`}
+                                  loading="lazy"
+                                  onError={() => {
+                                    setNearbyMediaUrls(current => {
+                                      const next = { ...current };
+                                      delete next[n.reference];
+                                      return next;
+                                    });
+                                    setNearbyPhotoStatus(current => ({...current, [n.reference]: 'unavailable'}));
+                                  }}
+                                  style={{width:'100%', maxHeight:220, objectFit:'cover', borderRadius:12, display:'block'}}
+                                />
+                                <button
+                                  type="button"
+                                  className="secondary small"
+                                  style={{marginTop:8}}
+                                  onClick={() => window.open(nearbyMediaUrls[n.reference], '_blank', 'noopener,noreferrer')}
+                                >
+                                  <ExternalLink size={15} /> View Photo
+                                </button>
+                              </>
+                            ) : nearbyPhotoStatus[n.reference] === 'loading' ? (
+                              <p className="muted">Loading complaint photo…</p>
+                            ) : (
+                              <p className="muted">Photo is attached, but it could not be loaded right now.</p>
+                            )}
                           </div>
+                        ) : (
+                          <p className="muted" style={{marginTop:10}}>No photo attached to this complaint.</p>
                         )}
                         <small>{n.department} · {n.status}</small>
 

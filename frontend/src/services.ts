@@ -336,6 +336,13 @@ export const officialServices: OfficialService[] = [
   { id: 'bbmp', title: 'Bruhat Bengaluru Mahanagara Palike', description: 'Bengaluru municipal services and civic information.', category: 'Government', icon: '🏙️', url: 'https://bbmp.gov.in/' }
 ];
 
+export function getLocalizedCategory(
+  category: string,
+  lang: Lang
+): string {
+  return categoryTranslations[category]?.[lang] ?? category;
+}
+
 export function getLocalizedServices(lang: Lang): OfficialService[] {
   return officialServices.map(service => {
     const translation = serviceTranslations[service.id];
@@ -343,7 +350,7 @@ export function getLocalizedServices(lang: Lang): OfficialService[] {
     return {
       ...service,
       description: translation?.description[lang] ?? service.description,
-      category: translation?.category[lang] ?? service.category
+      category: service.category
     };
   });
 }
