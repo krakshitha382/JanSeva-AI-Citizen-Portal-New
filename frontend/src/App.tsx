@@ -19,7 +19,7 @@ type Complaint = {
   department: string;
   category: string;
   status: string;
-  media_url?: string | null;
+  has_media?: boolean;
   latitude?: number;
   longitude?: number;
   created_at: string;
@@ -35,7 +35,7 @@ type Nearby = {
   distance_m: number;
   support_count: number;
   supported_by_me: boolean;
-  media_url?: string | null;
+  has_media?: boolean;
   created_at: string;
 };
 
@@ -1339,7 +1339,7 @@ const askAI = async (e: any) => {
               </button>
             </div>
 
-            <ComplaintList items={complaints.slice(0, 3)} empty={t.noComplaints} />
+            <ComplaintList items={complaints.slice(0, 3)} empty={t.noComplaints} token={token} />
           </>
         )}
 
@@ -1504,32 +1504,6 @@ const askAI = async (e: any) => {
                         </div>
 
                         <small>{n.department} · {n.status}</small>
-                        {n.media_url && (
-  <div style={{ marginTop: 12, marginBottom: 12 }}>
-    <img
-      src={`http://127.0.0.1:8000${n.media_url}`}
-      alt="Complaint evidence"
-      style={{
-        width: "100%",
-        maxWidth: 150,
-        height: 110,
-        objectFit: "cover",
-        borderRadius: 12,
-        border: "1px solid #eadbd7",
-        cursor: "pointer"
-      }}
-      onClick={() =>
-  window.open(
-    `${API}${n.media_url}`,
-    "_blank"
-  )
-}
-/>
-    <p style={{ fontSize: 12, color: "#777", marginTop: 5 }}>
-      Complaint evidence · Click to enlarge
-    </p>
-  </div>
-)}
 
                         <div className="nearby-actions">
                           <span>👥 {n.support_count} citizens support this</span>
@@ -1591,6 +1565,7 @@ const askAI = async (e: any) => {
   empty={t.noComplaints}
   onAudit={openAudit}
   onDelete={withdrawComplaint}
+  token={token}
 />
           </section>
         )}
@@ -1606,31 +1581,7 @@ const askAI = async (e: any) => {
               <button className="outline" type="button" disabled={!nearbyCoords.latitude || nearbyLoading} onClick={()=>loadNearby()}>Refresh</button>
             </div>
             {nearbyCoords.latitude && <p className="muted">Location: {Number(nearbyCoords.latitude).toFixed(5)}, {Number(nearbyCoords.longitude).toFixed(5)}</p>}
-            {nearbyLoading ? <p className="muted">Loading nearby reports…</p> : !nearbyCoords.latitude ? <div className="empty-state">Share your location to find public complaints nearby. Location permission is used only for this search.</div> : nearby.length===0 ? <div className="empty-state">No open complaints found within this radius.</div> : <div className="complaint-list">{nearby.map(n=><article className="nearby-card" key={n.reference}><div className="nearby-card-top"><b>{n.title}</b><span>{n.distance_m} m away</span></div><p>{n.description}</p><small>{n.category} · {n.department} · {n.status}</small>{n.media_url && (
-  <div style={{ margin: "12px 0" }}>
-    <img
-      src={`http://127.0.0.1:8000${n.media_url}`}
-      alt="Complaint evidence"
-      style={{
-        width: "100%",
-        maxWidth: 220,
-        height: 150,
-        objectFit: "cover",
-        borderRadius: 12,
-        border: "1px solid #eadbd7"
-      }}
-      onClick={() =>
-        window.open(
-          `http://127.0.0.1:8000${n.media_url}`,
-          "_blank"
-        )
-      }
-    />
-    <p style={{ fontSize: 12, color: "#777" }}>
-      Complaint evidence · Click to enlarge
-    </p>
-  </div>
-)}<div className="nearby-actions"><span>👥 {n.support_count} supporters</span><button type="button" disabled={n.supported_by_me} className={n.supported_by_me?'support-btn supported':'support-btn'} onClick={()=>supportNearby(n.reference)}>{n.supported_by_me?'Supported ✓':"I'm facing this too"}</button></div></article>)}</div>}
+            {nearbyLoading ? <p className="muted">Loading nearby reports…</p> : !nearbyCoords.latitude ? <div className="empty-state">Share your location to find public complaints nearby. Location permission is used only for this search.</div> : nearby.length===0 ? <div className="empty-state">No open complaints found within this radius.</div> : <div className="complaint-list">{nearby.map(n=><article className="nearby-card" key={n.reference}><div className="nearby-card-top"><b>{n.title}</b><span>{n.distance_m} m away</span></div><p>{n.description}</p><small>{n.category} · {n.department} · {n.status}</small><div className="nearby-actions"><span>👥 {n.support_count} supporters</span><button type="button" disabled={n.supported_by_me} className={n.supported_by_me?'support-btn supported':'support-btn'} onClick={()=>supportNearby(n.reference)}>{n.supported_by_me?'Supported ✓':"I'm facing this too"}</button></div></article>)}</div>}
             <p className="privacy-note">Nearby results use complaint coordinates saved with the report. Approximate distances are calculated by the server.</p>
           </section>
         )}
@@ -1985,7 +1936,11 @@ const askAI = async (e: any) => {
           <section className="panel">
             <button className="text-btn" onClick={() => setPage('profile')}>← Back to Profile</button>
             <h2>My Activity</h2><p className="muted">Your complaint submissions and their latest available status.</p>
-            <ComplaintList items={complaints} empty="You have not submitted any complaints yet." />
+            <ComplaintList
+              items={complaints}
+              empty="You have not submitted any complaints yet."
+              token={token}
+            />
           </section>
         )}
 
@@ -2068,7 +2023,50 @@ function Action({ icon, title, desc, onClick }: any) {
   );
 }
 
-function ComplaintList({ items, empty, onAudit, onDelete }: any) {
+
+function ComplaintList({ items, empty, onAudit, onDelete, token }: any) {
+  const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const loadMedia = async () => {
+      for (const c of items) {
+        if (!c.has_media || mediaUrls[c.reference]) continue;
+
+        try {
+          const res = await fetch(
+            `${API}/api/complaints/${c.reference}/media-url`,
+            {
+              headers: {
+                Authorization: `Bearer ${token}`
+              }
+            }
+          );
+
+          if (!res.ok) continue;
+
+          const data = await res.json();
+
+          if (!cancelled && data.url) {
+            setMediaUrls(prev => ({
+              ...prev,
+              [c.reference]: data.url
+            }));
+          }
+        } catch (error) {
+          console.error("Unable to load complaint photo:", error);
+        }
+      }
+    };
+
+    if (token) loadMedia();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [items, token]);
+
   if (!items.length) {
     return (
       <div className="empty">
@@ -2092,49 +2090,60 @@ function ComplaintList({ items, empty, onAudit, onDelete }: any) {
           <b>{c.title}</b>
           <p>{c.department}</p>
           <small>{new Date(c.created_at).toLocaleString()}</small>
-          {c.media_url && (
-  <div style={{ marginTop: 14 }}>
-    <img
-      src={`http://127.0.0.1:8000${c.media_url}`}
-      alt="Complaint evidence"
-      style={{
-        width: "100%",
-        maxWidth: 320,
-        height: 190,
-        objectFit: "cover",
-        borderRadius: 12,
-        border: "1px solid #eadbd7",
-        cursor: "pointer"
-      }}
-      onClick={() =>
-        window.open(
-          `http://127.0.0.1:8000${c.media_url}`,
-          "_blank"
-        )
-      }
-    />
-    <p style={{ fontSize: 13, color: "#777", marginTop: 5 }}>
-      Complaint photo · Click to view full size
-    </p>
-  </div>
-)}
-          <button type="button" className="outline" style={{marginTop:10}} onClick={() => onAudit(c.reference)}><History size={14}/> Track & view audit</button>
+
+          {c.has_media && mediaUrls[c.reference] && (
+            <div style={{ marginTop: 14 }}>
+              <img
+                src={mediaUrls[c.reference]}
+                alt="Complaint evidence"
+                style={{
+                  width: "100%",
+                  maxWidth: 320,
+                  height: 190,
+                  objectFit: "cover",
+                  borderRadius: 12,
+                  border: "1px solid #eadbd7",
+                  cursor: "pointer"
+                }}
+                onClick={() =>
+                  window.open(
+                    mediaUrls[c.reference],
+                    "_blank",
+                    "noopener,noreferrer"
+                  )
+                }
+              />
+              <p style={{ fontSize: 13, color: "#777", marginTop: 5 }}>
+                Complaint photo · Click to view full size
+              </p>
+            </div>
+          )}
+
+          <button
+            type="button"
+            className="outline"
+            style={{ marginTop: 10 }}
+            onClick={() => onAudit(c.reference)}
+          >
+            <History size={14} /> Track & view audit
+          </button>
+
           {c.status === "Submitted" && onDelete && (
-  <button
-    type="button"
-    className="outline"
-    style={{
-      marginTop: 10,
-      marginLeft: 8,
-      color: "#dc2626",
-      borderColor: "#dc2626"
-    }}
-    onClick={() => onDelete(c.reference)}
-    title="Withdraw complaint"
-  >
-    <Trash2 size={14} /> Withdraw
-  </button>
-)}
+            <button
+              type="button"
+              className="outline"
+              style={{
+                marginTop: 10,
+                marginLeft: 8,
+                color: "#dc2626",
+                borderColor: "#dc2626"
+              }}
+              onClick={() => onDelete(c.reference)}
+              title="Withdraw complaint"
+            >
+              <Trash2 size={14} /> Withdraw
+            </button>
+          )}
 
           {c.latitude && c.longitude && (
             <div className="map-link">
