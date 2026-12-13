@@ -732,19 +732,19 @@ const resendForgotOTP = async () => {
   const loadNearbyPhotos = async () => {
     setNearbyMediaUrls({});
 
-    if (!token || !form.latitude || !form.longitude) return;
+    if (!token || !nearbyCoords.latitude || !nearbyCoords.longitude) return;
 
     const photos = await Promise.all(
       nearby
         .filter(item => item.has_media)
         .map(async item => {
           try {
-            const params = new URLSearchParams({
-              latitude: form.latitude,
-longitude: form.longitude,
-radius_m: nearbyRadius,
-category: form.category
-            });
+          const params = new URLSearchParams({
+  latitude: nearbyCoords.latitude,
+  longitude: nearbyCoords.longitude,
+  radius_m: nearbyRadius,
+  category: 'All'
+});
 
             const data = await call(
               `/api/complaints/${item.reference}/nearby-media-url?${params.toString()}`
@@ -777,7 +777,7 @@ category: form.category
   return () => {
     cancelled = true;
   };
-}, [nearby, form.latitude, form.longitude, form.category, token]);
+}, [nearby, nearbyCoords.latitude, nearbyCoords.longitude, nearbyRadius, token]);
 
   const submitComplaint = async (e: any) => {
     e.preventDefault();
