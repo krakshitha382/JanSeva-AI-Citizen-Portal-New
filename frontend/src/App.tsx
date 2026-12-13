@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { getLocalizedServices } from './services';
+import { getLocalizedServices, officialServices } from './services';
 
 import {
   House, ClipboardList, Compass, Bell, UserRound,
@@ -1828,11 +1828,24 @@ const askAI = async (e: any) => {
             <div className="section-head"><div><button className="text-btn" onClick={()=>setPage('home')}>← Back to Home</button><h2>{servicePageTitle}</h2><p>Services and official destinations for this category</p></div></div>
             <div className="service-search-wrap"><Search size={18}/><input aria-label="Search services" value={serviceSearch} onChange={e=>setServiceSearch(e.target.value)} placeholder="Search within this category…" /></div>
             <div className="official-service-grid">
-              {localizedServices.filter(service=>(serviceCategory==='All'||service.category===serviceCategory) && (service.title+' '+service.description+' '+service.category).toLowerCase().includes(serviceSearch.toLowerCase())).map(service=>(
+              {localizedServices.filter(service => {
+                // Filter with the canonical English category from officialServices.
+                // The localized service.category is only for display; it must not
+                // be compared with the English serviceCategory filter value.
+                const original = officialServices.find(item => item.id === service.id);
+                const categoryMatches = serviceCategory === 'All' || original?.category === serviceCategory;
+                const searchText = `${service.title} ${service.description} ${service.category}`.toLocaleLowerCase();
+                return categoryMatches && searchText.includes(serviceSearch.toLocaleLowerCase());
+              }).map(service=>(
                 <article className="official-service-card" key={service.id}><div className="official-service-card-top"><span className="official-service-icon">{service.icon}</span><span className="official-service-tag">External government portal</span></div><h3>{service.title}</h3><p>{service.description}</p><small>{service.category}</small><a className="service-link-btn" href={service.url} target="_blank" rel="noopener noreferrer">Open official portal <ExternalLink size={15}/></a></article>
               ))}
             </div>
-            {localizedServices.filter(service=>(serviceCategory==='All'||service.category===serviceCategory) && (service.title+' '+service.description+' '+service.category).toLowerCase().includes(serviceSearch.toLowerCase())).length===0 && <div className="empty-state">There are no verified external portal links in this category yet. JanSeva can show guidance here, but live applications require authorized integrations.</div>}
+            {localizedServices.filter(service => {
+              const original = officialServices.find(item => item.id === service.id);
+              const categoryMatches = serviceCategory === 'All' || original?.category === serviceCategory;
+              const searchText = `${service.title} ${service.description} ${service.category}`.toLocaleLowerCase();
+              return categoryMatches && searchText.includes(serviceSearch.toLocaleLowerCase());
+            }).length===0 && <div className="empty-state">There are no verified external portal links in this category yet. JanSeva can show guidance here, but live applications require authorized integrations.</div>}
             <div className="service-demo-note"><ShieldCheck size={17}/> External portals are operated by their respective departments. JanSeva does not collect their passwords, OTPs or payments.</div>
           </section>
         )}
@@ -2165,7 +2178,10 @@ function ComplaintList({ items, empty, onAudit, onDelete, token }: any) {
 
     const loadMedia = async () => {
       for (const c of items) {
-        if (!c.has_media || mediaUrls[c.reference]) continue;
+        // Do not rely solely on has_media: older backend responses may omit
+        // this field even when a photo exists. The endpoint safely returns 404
+        // for complaints without evidence.
+        if (mediaUrls[c.reference]) continue;
 
         try {
           const res = await fetch(
