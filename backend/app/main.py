@@ -928,12 +928,19 @@ def create_complaint(
     db.refresh(c)
 
     return complaint_json(c)
+
 @app.post("/api/complaints/{reference}/media")
-async def upload_media(reference: str, file: UploadFile = File(...), user: User = Depends(current_user), db: Session = Depends(db_dep)):
+async def upload_media(
+    reference: str,
+    file: UploadFile = File(...),
+    user: User = Depends(current_user),
+    db: Session = Depends(db_dep)
+):
     c = db.query(Complaint).filter(
         Complaint.reference == reference,
         Complaint.user_id == user.id
     ).first()
+
     if not c:
         raise HTTPException(404, "Complaint not found")
 
@@ -942,26 +949,41 @@ async def upload_media(reference: str, file: UploadFile = File(...), user: User 
         "image/png": ".png",
         "image/webp": ".webp",
     }
-    if file.content_type not in allowed_types:
-        raise HTTPException(400, "Only JPG, PNG or WEBP images are allowed")
 
-    content = await file.read(5 * 1024 * 1024 + 1)
+    if file.content_type not in allowed_types:
+        raise HTTPException(
+            400,
+            "Only JPG, PNG or WEBP images are allowed"
+        )
+
+    # Maximum upload size: 10 MB
+    MAX_FILE_SIZE = 10 * 1024 * 1024
+
+    content = await file.read(MAX_FILE_SIZE + 1)
+
     if not content:
         raise HTTPException(400, "The selected image is empty")
-    if len(content) > 5 * 1024 * 1024:
-        raise HTTPException(400, "Image must be 5 MB or smaller")
 
-    # Generate the storage path on the server; never trust a client-supplied path.
+    if len(content) > MAX_FILE_SIZE:
+        raise HTTPException(400, "Image must be 10 MB or smaller")
+
+    # Generate a unique storage path
     name = f"{uuid.uuid4().hex}{allowed_types[file.content_type]}"
     storage_path = f"complaints/{reference}/{name}"
-    encoded_path = "/".join(httpx.URL("https://placeholder/" + part).raw_path.decode().split("/")[2:] for part in [])
-    # Quote each path segment so references and filenames are URL-safe.
+
     from urllib.parse import quote
-    object_path = "/".join(quote(part, safe="") for part in storage_path.split("/"))
-    upload_url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}/{object_path}"
+
+    object_path = "/".join(
+        quote(part, safe="") for part in storage_path.split("/")
+    )
+
+    upload_url = (
+        f"{SUPABASE_URL}/storage/v1/object/"
+        f"{SUPABASE_BUCKET}/{object_path}"
+    )
 
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with httpx.AsyncClient(timeout=60) as client:
             response = await client.post(
                 upload_url,
                 headers={
@@ -971,19 +993,36 @@ async def upload_media(reference: str, file: UploadFile = File(...), user: User 
                 },
                 content=content,
             )
+
         if response.status_code not in (200, 201):
-            print("Supabase Storage upload failed:", supabase_storage_error(response))
-            raise HTTPException(502, "Could not save the complaint photo. Please try again.")
+            print(
+                "Supabase Storage upload failed:",
+                supabase_storage_error(response)
+            )
+            raise HTTPException(
+                502,
+                "Could not save the complaint photo. Please try again."
+            )
+
     except HTTPException:
         raise
     except httpx.HTTPError as exc:
-        print("Supabase Storage connection failed:", type(exc).__name__)
-        raise HTTPException(502, "Photo storage is temporarily unavailable.")
+        print(
+            "Supabase Storage connection failed:",
+            type(exc).__name__
+        )
+        raise HTTPException(
+            502,
+            "Photo storage is temporarily unavailable."
+        )
 
     c.media_path = storage_path
     db.commit()
-    return {"message": "Evidence uploaded", "has_media": True}
 
+    return {
+        "message": "Evidence uploaded",
+        "has_media": True
+    }
 
 @app.get("/api/complaints/{reference}/media-url")
 async def complaint_media_url(reference: str, user: User = Depends(current_user), db: Session = Depends(db_dep)):

@@ -1619,7 +1619,7 @@ const askAI = async (e: any) => {
               )}
 
               <div className="evidence-picker">
-                <label>Photo evidence (optional)</label>
+                <label>Photo evidence</label>
                 <input
                   ref={cameraInputRef}
                   type="file"
