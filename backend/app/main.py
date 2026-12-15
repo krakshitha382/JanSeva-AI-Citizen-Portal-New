@@ -1,11 +1,13 @@
 from datetime import datetime, timedelta, timezone
+from math import radians, sin, cos, asin, sqrt
+from sqlalchemy import Boolean, ForeignKey
 from pathlib import Path
 from typing import Optional
 from google import genai
 from dotenv import load_dotenv
 load_dotenv()
 import hashlib, os, secrets, uuid
-
+from rapidfuzz import fuzz
 import httpx
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
@@ -91,6 +93,8 @@ class Complaint(Base):
     longitude = Column(Float, nullable=True)
     address = Column(String(500), nullable=True)
     media_path = Column(String(500), nullable=True)
+    is_duplicate = Column(Boolean, nullable=False, default=False)
+    duplicate_of = Column(Integer, ForeignKey("complaints.id"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 class ComplaintSupport(Base):
@@ -275,7 +279,27 @@ def current_user(creds: HTTPAuthorizationCredentials = Depends(bearer), db: Sess
     return user
 
 def user_json(u): return {"id":u.id,"name":u.name,"phone":u.phone,"email":u.email,"gender":u.gender,"language":u.preferred_language,"pin_enabled":bool(u.pin_hash),"phone_verified":bool(u.phone_verified)}
-def complaint_json(c): return {"id":c.id,"reference":c.reference,"title":c.title,"description":c.description,"department":c.department,"category":c.category,"status":c.status,"latitude":c.latitude,"longitude":c.longitude,"address":c.address,"has_media":bool(c.media_path and c.media_path.startswith("complaints/")),"created_at":c.created_at.isoformat() if c.created_at else None}
+def complaint_json(c):
+    return {
+        "id": c.id,
+        "reference": c.reference,
+        "title": c.title,
+        "description": c.description,
+        "department": c.department,
+        "category": c.category,
+        "status": c.status,
+        "latitude": c.latitude,
+        "longitude": c.longitude,
+        "address": c.address,
+        "has_media": bool(
+            c.media_path and c.media_path.startswith("complaints/")
+        ),
+        "is_duplicate": bool(c.is_duplicate),
+        "duplicate_of": c.duplicate_of,
+        "created_at": (
+            c.created_at.isoformat() if c.created_at else None
+        )
+    }
 def haversine_m(lat1, lon1, lat2, lon2):
     from math import radians, sin, cos, asin, sqrt
     r=6371000
@@ -454,7 +478,7 @@ def resend_otp(data: ResendOTPIn, db: Session = Depends(db_dep)):
 
     print(f"[JAN SEVA DEV OTP] {phone}: {code}")
 
-    if os.getenv("DEMO_MODE", "false").lower() == "true":
+    if os.getenv("DEV_RETURN_OTP", "false").lower() == "true":
         generic["dev_otp"] = code
 
     return generic
@@ -748,15 +772,162 @@ def support_complaint(reference: str, user: User = Depends(current_user), db: Se
     return {"message":"Your support was recorded","support_count":support_count(db,c.id),"supported":True}
 
 @app.post("/api/complaints")
-def create_complaint(data: ComplaintIn, user: User = Depends(current_user), db: Session = Depends(db_dep)):
-    if (data.latitude is None) != (data.longitude is None): raise HTTPException(400,"Latitude and longitude must be supplied together")
-    c = Complaint(reference="JS-"+uuid.uuid4().hex[:10].upper(), user_id=user.id, **data.model_dump())
-    db.add(c); db.flush()
-    db.add(ComplaintEvent(complaint_id=c.id, event="Complaint submitted", status=c.status, remarks="Complaint received by JanSeva", actor_role="citizen"))
-    db.add(CitizenNotification(user_id=user.id, complaint_id=c.id, title="Complaint submitted", message=f"Your complaint {c.reference} has been registered.", kind="success"))
-    db.commit(); db.refresh(c)
-    return complaint_json(c)
+def create_complaint(
+    data: ComplaintIn,
+    user: User = Depends(current_user),
+    db: Session = Depends(db_dep)
+):
+    # Validate GPS coordinates
+    if (data.latitude is None) != (data.longitude is None):
+        raise HTTPException(
+            400,
+            "Latitude and longitude must be supplied together"
+        )
 
+    # Prepare complaint text
+    new_text = f"{data.title} {data.description}".strip()
+
+    new_department = (data.department or "").strip().lower()
+    new_category = (data.category or "General").strip().lower()
+
+    possible_duplicate = None
+
+    # Check recent open complaints
+    open_statuses = [
+        "Submitted",
+        "Under Review",
+        "Assigned",
+        "In Progress"
+    ]
+
+    existing_complaints = (
+        db.query(Complaint)
+        .filter(Complaint.status.in_(open_statuses))
+        .order_by(Complaint.created_at.desc())
+        .limit(500)
+        .all()
+    )
+
+    for old in existing_complaints:
+
+        # Match department and category
+        if (old.department or "").strip().lower() != new_department:
+            continue
+
+        if (old.category or "General").strip().lower() != new_category:
+            continue
+
+        # Compare text similarity
+        old_text = f"{old.title} {old.description}".strip()
+
+        similarity = fuzz.token_set_ratio(
+            new_text,
+            old_text
+        )
+
+        if similarity < 82:
+            continue
+
+        # Check distance when both complaints have GPS
+        if (
+            data.latitude is not None
+            and data.longitude is not None
+            and old.latitude is not None
+            and old.longitude is not None
+        ):
+            lat1 = radians(data.latitude)
+            lon1 = radians(data.longitude)
+            lat2 = radians(old.latitude)
+            lon2 = radians(old.longitude)
+
+            dlat = lat2 - lat1
+            dlon = lon2 - lon1
+
+            a = (
+                sin(dlat / 2) ** 2
+                + cos(lat1) * cos(lat2) * sin(dlon / 2) ** 2
+            )
+
+            distance = 6371000 * 2 * asin(sqrt(a))
+
+            if distance > 100:
+                continue
+
+        possible_duplicate = old
+        break
+
+    # Create the new complaint without deleting or merging anything
+    complaint_data = data.model_dump()
+
+    c = Complaint(
+        reference="JS-" + uuid.uuid4().hex[:10].upper(),
+        user_id=user.id,
+        is_duplicate=possible_duplicate is not None,
+        duplicate_of=(
+            possible_duplicate.id
+            if possible_duplicate
+            else None
+        ),
+        **complaint_data
+    )
+
+    db.add(c)
+    db.flush()
+
+    # Preserve complaint submission event
+    db.add(
+        ComplaintEvent(
+            complaint_id=c.id,
+            event="Complaint submitted",
+            status=c.status,
+            remarks="Complaint received by JanSeva",
+            actor_role="citizen"
+        )
+    )
+
+    # Add an additional event if a possible duplicate is detected
+    if possible_duplicate:
+        db.add(
+            ComplaintEvent(
+                complaint_id=c.id,
+                event="Possible duplicate detected",
+                status=c.status,
+                remarks=(
+                    f"Possible match with complaint "
+                    f"{possible_duplicate.reference}. "
+                    "Pending admin verification."
+                ),
+                actor_role="system"
+            )
+        )
+
+    # Preserve citizen notification
+    if possible_duplicate:
+        notification_title = "Complaint submitted for review"
+        notification_message = (
+            f"Your complaint {c.reference} has been registered "
+            "and flagged for verification."
+        )
+    else:
+        notification_title = "Complaint submitted"
+        notification_message = (
+            f"Your complaint {c.reference} has been registered."
+        )
+
+    db.add(
+        CitizenNotification(
+            user_id=user.id,
+            complaint_id=c.id,
+            title=notification_title,
+            message=notification_message,
+            kind="success"
+        )
+    )
+
+    db.commit()
+    db.refresh(c)
+
+    return complaint_json(c)
 @app.post("/api/complaints/{reference}/media")
 async def upload_media(reference: str, file: UploadFile = File(...), user: User = Depends(current_user), db: Session = Depends(db_dep)):
     c = db.query(Complaint).filter(

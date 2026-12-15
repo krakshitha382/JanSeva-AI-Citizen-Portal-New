@@ -30,3 +30,15 @@ uploads/
 .vscode/
 .DS_Store
 Thumbs.db
+
+
+# Additional Python environments
+.venv-new/
+.venv-windows/
+backend/.venv311/
+
+# Local debugging files
+main_changes.txt
+
+# Python environment files
+.env.local
